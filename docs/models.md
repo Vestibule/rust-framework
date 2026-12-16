@@ -170,6 +170,13 @@ update!(theme { value: "light" }).await?;
 
 `#[model]` generates a `{Model}Key` struct (such as `UserSettingKey`) that converts from a tuple of its fields, so `find`, `find_or_fail`, `find_many`, and `destroy` accept either a tuple or the key struct. Every key column must be provided when creating a row, and `update!`, `delete`, `fresh`, `refresh`, and `is` match on every key column. Route model binding requires an explicit `#[model(route_key = "..")]` on models with a composite key.
 
+Some features only apply to single-column primary keys:
+
+- Composite key fields cannot be `Option<T>` or marked with `#[default]`.
+- `chunk_by_id` and `lazy_by_id` (and their `_desc` variants) return an error on composite-key models; use `chunk` with `order_by` or `cursor_paginate` instead.
+- `#[model(searchable)]`, `#[belongs_to_many]`, `#[morph_one]`, `#[morph_many]`, `#[morph]`, and `of_many` (`latest_of_many` / `oldest_of_many`) require a single-column primary key.
+- `#[has_one]` and `#[has_many]` on a composite-key model require an explicit `local_key`, and `#[belongs_to]` targeting a composite-key model requires an explicit `owner_key`.
+
 <a name="defining-fields"></a>
 ### Defining fields
 

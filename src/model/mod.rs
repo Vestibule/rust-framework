@@ -469,6 +469,83 @@ pub use laravel_rust_model_macros::join_row;
 ///     pub rank: i64,
 /// }
 /// ```
+///
+/// A `#[morph]` enum requires every variant model to have a single-column primary key:
+///
+/// ```compile_fail
+/// # use laravel::model::{model, morph};
+/// #[model]
+/// pub struct Setting {
+///     #[key]
+///     pub user_id: i64,
+///     #[key]
+///     pub name: String,
+/// }
+///
+/// #[morph]
+/// pub enum Target {
+///     Setting(Setting),
+/// }
+/// ```
+///
+/// A `#[belongs_to]` relation pointing to a composite-key parent requires an explicit `owner_key`:
+///
+/// ```compile_fail
+/// # use laravel::model::{BelongsTo, model};
+/// #[model]
+/// pub struct Parent {
+///     #[key]
+///     pub tenant_id: i64,
+///     #[key]
+///     pub code: String,
+/// }
+///
+/// #[model]
+/// pub struct Child {
+///     pub id: i64,
+///     pub parent_id: i64,
+///     #[belongs_to]
+///     pub parent: BelongsTo<Parent>,
+/// }
+/// ```
+///
+/// A `#[belongs_to_many]` relation requires a single-column primary key on both models:
+///
+/// ```compile_fail
+/// # use laravel::model::{BelongsToMany, model};
+/// #[model]
+/// pub struct User {
+///     pub id: i64,
+///     #[belongs_to_many]
+///     pub settings: BelongsToMany<Setting>,
+/// }
+///
+/// #[model]
+/// pub struct Setting {
+///     #[key]
+///     pub user_id: i64,
+///     #[key]
+///     pub name: String,
+/// }
+/// ```
+///
+/// Creating a composite-key model with [`create!`] requires every key column:
+///
+/// ```compile_fail,E0080
+/// # use laravel::model::{create, model};
+/// #[model]
+/// pub struct Setting {
+///     #[key]
+///     pub user_id: i64,
+///     #[key]
+///     pub name: String,
+///     pub value: String,
+/// }
+///
+/// # async fn example() -> laravel::Result<()> {
+/// let _ = create!(Setting { user_id: 1, value: "dark" }).await?;
+/// # Ok(()) }
+/// ```
 pub use laravel_rust_model_macros::model;
 
 /// Declares the models that a `#[morph_to]` relation may hold, as an enum with one variant for

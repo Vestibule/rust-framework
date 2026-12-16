@@ -1477,6 +1477,15 @@ async fn null_safe_comparisons() -> laravel::Result<()> {
     assert_eq!(ids(col("b").ne(2_i64)).await?, [1]);
     assert_eq!(ids(!col("b").is_distinct_from(None::<i64>)).await?, [3, 4]);
 
+    let pair = db::expr((col("a"), col("b")));
+    assert_eq!(ids(pair.clone().is_distinct_from((1_i64, 1_i64))).await?, [2, 3, 4]);
+    assert_eq!(ids(!pair.clone().is_distinct_from((1_i64, 1_i64))).await?, [1]);
+    assert_eq!(
+        ids(pair.clone().is_distinct_from((1_i64, None::<i64>))).await?,
+        [1, 2, 4]
+    );
+    assert_eq!(ids(!pair.is_distinct_from((1_i64, None::<i64>))).await?, [3]);
+
     Ok(())
 }
 
@@ -2882,6 +2891,134 @@ async fn row_values_execute_on_sqlite() -> laravel::Result<()> {
         .pluck("label")
         .await?;
     assert_eq!(excluded, ["b"]);
+
+    Ok(())
+}
+
+#[test]
+fn row_value_distinct_compiles_for_every_dialect() {
+    let pair = db::expr((col("user_id"), col("name")));
+
+    assert_sql(
+        &sqlite()
+            .table("user_settings")
+            .filter(pair.clone().is_distinct_from((1_i64, "theme"))),
+        "select * from `user_settings` where (`user_id`, `name`) is not (?, ?)",
+        &[value(1_i64), text("theme")],
+    );
+    assert_sql(
+        &sqlite()
+            .table("user_settings")
+            .filter(!pair.clone().is_distinct_from((1_i64, "theme"))),
+        "select * from `user_settings` where (`user_id`, `name`) is (?, ?)",
+        &[value(1_i64), text("theme")],
+    );
+
+    #[cfg(feature = "database-postgres")]
+    {
+        assert_sql(
+            &postgres()
+                .table("user_settings")
+                .filter(pair.clone().is_distinct_from((1_i64, "theme"))),
+            r#"select * from "user_settings" where ("user_id", "name") is distinct from ($1, $2)"#,
+            &[value(1_i64), text("theme")],
+        );
+        assert_sql(
+            &postgres()
+                .table("user_settings")
+                .filter(!pair.clone().is_distinct_from((1_i64, "theme"))),
+            r#"select * from "user_settings" where ("user_id", "name") is not distinct from ($1, $2)"#,
+            &[value(1_i64), text("theme")],
+        );
+    }
+
+    #[cfg(feature = "database-mysql")]
+    for conn in [mysql(), mariadb()] {
+        assert_sql(
+            &conn
+                .table("user_settings")
+                .filter(pair.clone().is_distinct_from((1_i64, "theme"))),
+            "select * from `user_settings` where (not (`user_id` <=> ?) or not (`name` <=> ?))",
+            &[value(1_i64), text("theme")],
+        );
+        assert_sql(
+            &conn
+                .table("user_settings")
+                .filter(!pair.clone().is_distinct_from((1_i64, "theme"))),
+            "select * from `user_settings` where (`user_id` <=> ? and `name` <=> ?)",
+            &[value(1_i64), text("theme")],
+        );
+        assert_sql(
+            &conn
+                .table("user_settings")
+                .filter(col("active").eq(true) & pair.clone().is_distinct_from((1_i64, "theme"))),
+            "select * from `user_settings` where `active` = ? and (not (`user_id` <=> ?) or not (`name` <=> ?))",
+            &[value(true), value(1_i64), text("theme")],
+        );
+        assert_sql(
+            &conn
+                .table("user_settings")
+                .filter(col("active").eq(true) | !pair.clone().is_distinct_from((1_i64, "theme"))),
+            "select * from `user_settings` where `active` = ? or (`user_id` <=> ? and `name` <=> ?)",
+            &[value(true), value(1_i64), text("theme")],
+        );
+        assert_sql(
+            &conn
+                .table("user_settings")
+                .filter(pair.clone().is_distinct_from((1_i64, None::<String>))),
+            "select * from `user_settings` where (not (`user_id` <=> ?) or `name` is not null)",
+            &[value(1_i64)],
+        );
+        assert_sql(
+            &conn
+                .table("user_settings")
+                .filter(!pair.clone().is_distinct_from((1_i64, None::<String>))),
+            "select * from `user_settings` where (`user_id` <=> ? and `name` is null)",
+            &[value(1_i64)],
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_value_distinct_executes_with_nulls_on_sqlite() -> laravel::Result<()> {
+    let conn = sqlite();
+    conn.schema()
+        .create("nullable_pairs", |table| {
+            table.id();
+            table.big_integer("a").nullable();
+            table.string("b").nullable();
+        })
+        .await?;
+    conn.table("nullable_pairs")
+        .insert([
+            values! { id: 1, a: 1, b: "x" },
+            values! { id: 2, a: 1, b: "y" },
+            values! { id: 3, a: 1, b: None::<String> },
+            values! { id: 4, a: None::<i64>, b: "x" },
+            values! { id: 5, a: None::<i64>, b: None::<String> },
+        ])
+        .await?;
+
+    let pair = db::expr((col("a"), col("b")));
+    let ids = |condition: db::Condition| {
+        conn.table("nullable_pairs")
+            .filter(condition)
+            .order_by("id")
+            .pluck::<i64>("id")
+    };
+
+    assert_eq!(ids(pair.clone().is_distinct_from((1_i64, "x"))).await?, [2, 3, 4, 5]);
+    assert_eq!(ids(!pair.clone().is_distinct_from((1_i64, "x"))).await?, [1]);
+    assert_eq!(
+        ids(pair.clone().is_distinct_from((1_i64, None::<String>))).await?,
+        [1, 2, 4, 5]
+    );
+    assert_eq!(ids(!pair.clone().is_distinct_from((1_i64, None::<String>))).await?, [3]);
+    assert_eq!(
+        ids(pair.clone().is_distinct_from((None::<i64>, None::<String>))).await?,
+        [1, 2, 3, 4]
+    );
+    assert_eq!(ids(!pair.is_distinct_from((None::<i64>, None::<String>))).await?, [5]);
 
     Ok(())
 }

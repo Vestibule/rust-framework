@@ -85,26 +85,38 @@ pub async fn route_key<P: Model + RouteModel>(request: &Request, parameter: &str
 
 /// The row-skipping condition for the `P` that the route parameter names, for
 /// [`Unique::ignore_route`].
-type RouteModelKey = for<'r> fn(&'r Request, &'r str, Option<&'r str>) -> BoxFuture<'r, crate::Result<Ignored>>;
+type RouteModelKey = for<'r> fn(&'r Request, &'r str, Option<&'r str>) -> BoxFuture<'r, crate::Result<Option<Ignored>>>;
 
 fn route_model_key<'r, P: Model + RouteModel>(
     request: &'r Request,
     parameter: &'r str,
     column: Option<&'r str>,
-) -> BoxFuture<'r, crate::Result<Ignored>> {
+) -> BoxFuture<'r, crate::Result<Option<Ignored>>> {
     Box::pin(async move {
         let model: P = request.model(parameter).await?;
         if let Some(key_column) = P::META.key.as_column() {
             let key = P::META.key.get(&model).into_expr();
-            return Ok(Ignored::Key {
+            return Ok(Some(Ignored::Key {
                 column: column.unwrap_or(key_column.name()).to_owned(),
                 key,
-            });
+            }));
         }
         match column {
             None => {
-                let key = P::META.key.get(&model).into_expr();
-                Ok(Ignored::Condition(!P::META.key.expr().eq(key)))
+                let pairs = P::META
+                    .key
+                    .columns()
+                    .iter()
+                    .map(|&name| {
+                        let field = P::META
+                            .columns
+                            .iter()
+                            .find(|field| field.name == name)
+                            .expect("a key column is in `META.columns`");
+                        (name, (field.value)(&model).into_owned())
+                    })
+                    .collect();
+                Ok(Some(Ignored::Composite(pairs)))
             }
             Some(column) => {
                 let Some(field) = P::META
@@ -119,10 +131,13 @@ fn route_model_key<'r, P: Model + RouteModel>(
                     )));
                 };
                 let value = (field.value)(&model).into_owned();
-                Ok(Ignored::Value {
+                if is_null(&value) {
+                    return Ok(None);
+                }
+                Ok(Some(Ignored::Value {
                     column: field.name.to_owned(),
                     value,
-                })
+                }))
             }
         }
     })
@@ -138,19 +153,22 @@ enum Ignore {
 
 /// The row to skip. The rule compares text from the request with the column as text, so it matches
 /// integer, UUID, and text keys. It compares a typed ID, and a route model's key, with the column
-/// directly, or negates an equality condition for a composite-key route model.
+/// directly, or compares every key column of a composite-key route model with a null-safe
+/// disjunction.
 enum Ignored {
     Text { column: String, value: String },
     Value { column: String, value: db::Value<'static> },
     Key { column: String, key: Expr },
-    Condition(Condition),
+    Composite(Vec<(&'static str, db::Value<'static>)>),
 }
 
 impl Ignored {
-    fn column(&self) -> Option<&str> {
+    fn columns(&self) -> Vec<&str> {
         match self {
-            Self::Text { column, .. } | Self::Value { column, .. } | Self::Key { column, .. } => Some(column),
-            Self::Condition(_) => None,
+            Self::Text { column, .. } | Self::Value { column, .. } | Self::Key { column, .. } => {
+                vec![column.as_str()]
+            }
+            Self::Composite(pairs) => pairs.iter().map(|(column, _)| *column).collect(),
         }
     }
 }
@@ -292,7 +310,7 @@ impl Unique {
                     })
                 })
                 .transpose()?,
-            Some(Ignore::Route(parameter, key)) => Some(key(field.request("unique")?, parameter, named).await?),
+            Some(Ignore::Route(parameter, key)) => key(field.request("unique")?, parameter, named).await?,
         };
 
         let filters = self.lookup.route_filters(field, "unique").await?;
@@ -405,8 +423,8 @@ impl Lookup {
         route_filters: Vec<Condition>,
         ignored: Option<Ignored>,
     ) -> crate::Result<bool> {
-        let ignore_column = ignored.as_ref().and_then(Ignored::column);
-        for identifier in [self.table.as_str(), &self.column].into_iter().chain(ignore_column) {
+        let ignore_columns = ignored.as_ref().map(Ignored::columns).unwrap_or_default();
+        for identifier in [self.table.as_str(), &self.column].into_iter().chain(ignore_columns) {
             if !is_identifier_path(identifier) {
                 return Err(crate::error::fail(format!(
                     "`{identifier}` isn't a table or column name for a database validation rule"
@@ -427,9 +445,19 @@ impl Lookup {
                 let id = db::Value::Text(Some(id.into()));
                 holds(driver, &id).then(|| text(driver, &column).is_distinct_from(id))
             }
-            Ignored::Value { column, value: id } => holds(driver, &id).then(|| col(&column).is_distinct_from(id)),
+            Ignored::Value { column, value: id } => {
+                (!is_null(&id) && holds(driver, &id)).then(|| col(&column).is_distinct_from(id))
+            }
             Ignored::Key { column, key } => Some(col(&column).is_distinct_from(key)),
-            Ignored::Condition(condition) => Some(condition),
+            Ignored::Composite(pairs) => {
+                if pairs.is_empty() || pairs.iter().any(|(_, val)| !holds(driver, val)) {
+                    None
+                } else {
+                    Some(db::any(
+                        pairs.into_iter().map(|(column, val)| col(column).is_distinct_from(val)),
+                    ))
+                }
+            }
         });
 
         let query = connection

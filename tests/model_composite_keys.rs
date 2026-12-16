@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -6,11 +7,14 @@ use futures_util::TryStreamExt;
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
 use laravel::http::Request;
-use laravel::model::{BelongsTo, Changes, Draft, HasMany, Hooks, ModelNotFound, create, model, row, update};
+use laravel::model::{
+    BelongsTo, Changes, Draft, Faker, Fill, HasMany, Hooks, IntoCreate, ModelNotFound, create, factory, model, row,
+    update,
+};
 use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
 use laravel::validation::{DatabaseRules, Rule, Rules, Valid, Validate, ValidatesRequest};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[model(table = "setting_users")]
@@ -61,6 +65,7 @@ pub struct TenantItem {
     pub code: String,
     pub slug: String,
     pub title: String,
+    pub external_ref: Option<String>,
 }
 
 #[model(table = "unroutable_parents")]
@@ -200,6 +205,97 @@ impl ValidatesRequest for RenameTenantItemInvalidColumn {
     }
 }
 
+#[derive(Deserialize, Validate)]
+struct RenameTenantItemAlias {
+    #[validate(required)]
+    slug: String,
+}
+
+impl ValidatesRequest for RenameTenantItemAlias {
+    async fn authorize(_: &Request) -> laravel::Result<bool> {
+        Ok(true)
+    }
+
+    async fn rules(&self, _: &Request, rules: Rules) -> laravel::Result<Rules> {
+        Ok(rules.field(
+            "slug",
+            [Rule::unique_in::<String>("item_aliases", "slug").ignore_route::<TenantItem>("tenant_item")],
+        ))
+    }
+}
+
+#[derive(Deserialize, Validate)]
+struct RenameTenantItemByNullableColumn {
+    #[validate(required)]
+    slug: String,
+}
+
+impl ValidatesRequest for RenameTenantItemByNullableColumn {
+    async fn authorize(_: &Request) -> laravel::Result<bool> {
+        Ok(true)
+    }
+
+    async fn rules(&self, _: &Request, rules: Rules) -> laravel::Result<Rules> {
+        Ok(rules.field(
+            "slug",
+            [Rule::unique(TenantItem::slug)
+                .ignore_route::<TenantItem>("tenant_item")
+                .ignore_column("external_ref")],
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, laravel::Newtype)]
+pub struct AccountId(i64);
+
+impl fmt::Display for AccountId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, db::Embed)]
+pub struct LedgerMoney {
+    pub amount: i64,
+    pub currency: String,
+}
+
+#[model(table = "ledger_balances")]
+#[derive(PartialEq)]
+pub struct LedgerBalance {
+    #[key]
+    pub account_id: AccountId,
+    #[key]
+    pub code: String,
+    #[embed]
+    pub balance: LedgerMoney,
+    pub label: String,
+}
+
+#[factory(LedgerBalance)]
+pub struct LedgerBalanceFactory;
+
+impl LedgerBalanceFactory {
+    fn definition(fake: &mut Faker) -> impl IntoCreate<LedgerBalance> {
+        create!(LedgerBalance {
+            account_id: AccountId(fake.number(1..=10_000)),
+            code: fake.unique().word(),
+            balance: (LedgerMoney {
+                amount: 100,
+                currency: "USD".into(),
+            }),
+            label: fake.word(),
+        })
+    }
+}
+
+#[derive(Fill)]
+#[fills(LedgerBalance)]
+pub struct UpdateLedgerBalance {
+    pub balance: LedgerMoney,
+    pub label: String,
+}
+
 fn connection() -> ConnectionConfig {
     let mut connection = ConnectionConfig::new("sqlite::memory:");
     connection.max_connections = 1;
@@ -227,6 +323,14 @@ fn app() -> Application {
                 route.put(
                     "/items/{tenant_item}/bad-column",
                     |Valid(form): Valid<RenameTenantItemInvalidColumn>| async move { form.slug },
+                );
+                route.put(
+                    "/items/{tenant_item}/alias",
+                    |Valid(form): Valid<RenameTenantItemAlias>| async move { form.slug },
+                );
+                route.put(
+                    "/items/{tenant_item}/by-ref",
+                    |Valid(form): Valid<RenameTenantItemByNullableColumn>| async move { form.slug },
                 );
                 route.get(
                     "/linked/{linked_child}",
@@ -273,7 +377,28 @@ async fn create_tables() -> laravel::Result<()> {
             table.string("item_code");
             table.string("slug").unique();
             table.string("title");
+            table.string("external_ref").nullable();
             table.primary(["org_id", "item_code"]);
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
+        .create("item_aliases", |table| {
+            table.id();
+            table.big_integer("org_id").nullable();
+            table.string("item_code").nullable();
+            table.string("slug");
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
+        .create("ledger_balances", |table| {
+            table.big_integer("account_id");
+            table.string("code");
+            table.big_integer("balance_amount");
+            table.string("balance_currency");
+            table.string("label");
+            table.primary(["account_id", "code"]);
         })
         .await?;
     db::default_connection()?
@@ -872,6 +997,175 @@ async fn unique_ignore_route_works_on_composite_key_models_with_route_key() -> l
             .json(json!({ "slug": "alpha" }))
             .await
             .assert_status(500);
+
+        // Unique::ignore_route works with unique_in on another table (unqualified columns)
+        // and does not ignore rows whose composite key columns are NULL (null-safety)
+        db::table("item_aliases")
+            .insert([
+                db::values! { org_id: 7, item_code: "A-1", slug: "alpha-alias" },
+                db::values! { org_id: 7, item_code: "A-2", slug: "beta-alias" },
+                db::values! { org_id: 7, item_code: None::<String>, slug: "null-code-alias" },
+                db::values! { org_id: None::<i64>, item_code: "A-1", slug: "null-org-alias" },
+                db::values! { org_id: None::<i64>, item_code: None::<String>, slug: "both-null-alias" },
+            ])
+            .await?;
+
+        app.put("/items/alpha/alias")
+            .json(json!({ "slug": "alpha-alias" }))
+            .await
+            .assert_ok()
+            .assert_see("alpha-alias");
+        app.put("/items/alpha/alias")
+            .json(json!({ "slug": "fresh-alias" }))
+            .await
+            .assert_ok()
+            .assert_see("fresh-alias");
+        for taken in ["beta-alias", "null-code-alias", "null-org-alias", "both-null-alias"] {
+            app.put("/items/alpha/alias")
+                .json(json!({ "slug": taken }))
+                .await
+                .assert_status(422)
+                .assert_invalid_messages(&[("slug", "The slug has already been taken.")]);
+        }
+
+        // ignore_column on a composite-key route model whose column is None skips no row
+        // (matching Unique::ignore(None)), so existing rows whose column is NULL still conflict
+        app.put("/items/alpha/by-ref")
+            .json(json!({ "slug": "beta" }))
+            .await
+            .assert_status(422)
+            .assert_invalid_messages(&[("slug", "The slug has already been taken.")]);
+        app.put("/items/alpha/by-ref")
+            .json(json!({ "slug": "alpha" }))
+            .await
+            .assert_status(422)
+            .assert_invalid_messages(&[("slug", "The slug has already been taken.")]);
+        app.put("/items/alpha/by-ref")
+            .json(json!({ "slug": "brand-new" }))
+            .await
+            .assert_ok()
+            .assert_see("brand-new");
+
+        // When the route model's ignore_column is Some(..), its own row is skipped while
+        // other rows (including rows where that column is NULL) still trigger duplicate detection
+        let mut alpha = TenantItem::find_or_fail((7, "A-1")).await?;
+        update!(alpha {
+            external_ref: "ref-alpha"
+        })
+        .await?;
+        app.put("/items/alpha/by-ref")
+            .json(json!({ "slug": "alpha" }))
+            .await
+            .assert_ok()
+            .assert_see("alpha");
+        app.put("/items/alpha/by-ref")
+            .json(json!({ "slug": "beta" }))
+            .await
+            .assert_status(422)
+            .assert_invalid_messages(&[("slug", "The slug has already been taken.")]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn eager_loading_with_limit_on_composite_key_children_ranks_per_parent() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+
+        let alice = create!(SettingUser {
+            email: "alice@laravel.com",
+        })
+        .await?;
+        let bob = create!(SettingUser {
+            email: "bob@laravel.com",
+        })
+        .await?;
+
+        for (user, name, value) in [
+            (&alice, "theme", "dark"),
+            (&alice, "language", "en"),
+            (&alice, "accent", "indigo"),
+            (&bob, "theme", "light"),
+            (&bob, "language", "fr"),
+        ] {
+            user.settings().create().name(name).value(value).await?;
+        }
+
+        // Explicit ordering + limit exercises ranked() on composite-key children
+        let users = SettingUser::query()
+            .with(SettingUser::settings.query(|q| q.order_by(UserSetting::name.asc()).limit(1)))
+            .order_by(SettingUser::id.asc())
+            .get()
+            .await?;
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].settings.len(), 1);
+        assert_eq!(users[0].settings[0].name, "accent");
+        assert_eq!(users[1].settings.len(), 1);
+        assert_eq!(users[1].settings[0].name, "language");
+
+        // Limit without explicit order_by falls back to ordering by every composite key column
+        let users_default_order = SettingUser::query()
+            .with(SettingUser::settings.query(|q| q.limit(1)))
+            .order_by(SettingUser::id.asc())
+            .get()
+            .await?;
+        assert_eq!(users_default_order[0].settings.len(), 1);
+        assert_eq!(users_default_order[0].settings[0].name, "accent");
+        assert_eq!(users_default_order[1].settings.len(), 1);
+        assert_eq!(users_default_order[1].settings[0].name, "language");
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn composite_key_model_supports_embed_factory_fill_and_newtype_key() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+
+        let mut created = LedgerBalance::factory().create().await?;
+        let batch = LedgerBalance::factory().count(2).create().await?;
+        assert_eq!(batch.len(), 2);
+        assert_eq!(LedgerBalance::query().count().await?, 3);
+
+        let key = LedgerBalanceKey {
+            account_id: created.account_id,
+            code: created.code.clone(),
+        };
+        assert_eq!(LedgerBalance::find_or_fail(&key).await?, created);
+        assert_eq!(
+            LedgerBalance::find_or_fail((created.account_id, created.code.as_str())).await?,
+            created
+        );
+
+        let updated_money = LedgerMoney {
+            amount: 2500,
+            currency: "EUR".into(),
+        };
+        let fill = UpdateLedgerBalance {
+            balance: updated_money.clone(),
+            label: "Primary".into(),
+        };
+        update!(created { ..fill }).await?;
+        assert_eq!(created.balance, updated_money);
+        assert_eq!(created.label, "Primary");
+
+        let found_by_embed = LedgerBalance::query()
+            .filter(LedgerBalance::balance.amount.gt(1000) & LedgerBalance::balance.eq(&updated_money))
+            .get()
+            .await?;
+        assert_eq!(found_by_embed, vec![created.clone()]);
+
+        created.delete().await?;
+        assert_eq!(LedgerBalance::find(&key).await?, None);
+        assert_eq!(LedgerBalance::query().count().await?, 2);
 
         Ok(())
     })

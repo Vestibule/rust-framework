@@ -57,7 +57,7 @@ pub use laravel_database::model::{
     CreateMany, Created, Deleted, Draft, Eager, Factory, FakeInteger, Faker, Field, Fill, FillValue, FindOrCreate,
     ForMorph, ForParent, ForeignKey, FoundOrCreated, HasMany, HasManyThrough, HasOne, HasOneThrough, Hooks,
     IntoAggregate, IntoChildren, IntoCount, IntoCreate, IntoEager, IntoHas, IntoJoinValue, IntoKeys, IntoModels,
-    IntoMorph, IntoMorphParent, IntoParent, IntoRow, JoinMorphColumns, JoinRow, JoinValues, Joined, JoinedQuery,
+    IntoMorph, IntoMorphParent, IntoParent, IntoRow, JoinMorphColumns, JoinRow, JoinValues, Joined, JoinedQuery, Key,
     KeySource, Many, ManyToMany, Meta, Model, ModelKey, ModelList, ModelNotFound, Morph, MorphEager, MorphKey,
     MorphMany, MorphOf, MorphOne, MorphQuery, MorphRelation, MorphTo, MorphToMany, MorphType, MorphedByMany, Numeric,
     Ordered, Relation, RelationCount, RelationQuery, Replica, Stamp, SyncChanges, Unique, UpdateValue, Updated,

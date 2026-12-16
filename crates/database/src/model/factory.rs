@@ -1046,7 +1046,7 @@ impl<P: Model, N: Model, J: JoinItem<N>> ChildrenQuery<P> for ManyToMany<P, N, J
                 .iter()
                 .enumerate()
                 .map(|(index, model)| {
-                    let key = N::META.key.get(model).clone();
+                    let key = N::META.key.get(model);
                     (key, values.as_ref().map(|values| values(index)))
                 })
                 .collect();

@@ -1,6 +1,5 @@
 //! Queries that return models, through the methods of `Builder<M>` that run the query.
 
-use std::borrow::Borrow;
 use std::panic::Location;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,7 +11,7 @@ use super::relation::load_all;
 use super::{Column, ComparableTo, InlineColumn, Loader, Model, ModelNotFound, QueryTable, Timestamps};
 use crate::Result;
 use crate::db::{
-    Builder, ColumnName, Condition, Decode, Expr, ExprKind, IntoColumn, IntoExpr, MultipleRecordsFound, On,
+    Builder, ColumnName, Condition, Decode, Direction, Expr, ExprKind, IntoColumn, IntoExpr, MultipleRecordsFound, On,
     RecordNotFound, Row, Source, col, read,
 };
 use crate::error::ErrorInternals as _;
@@ -284,7 +283,7 @@ impl<M: Model> Builder<M> {
         let location = self.call_site();
         let mut query = self.clone().called_at(location);
         if query.select.order_by.is_empty() {
-            query.select.order_by.push(M::META.key.asc());
+            query.select.order_by.extend(M::META.key.orders(Direction::Asc));
         }
         select_joined_orders::<M>(&mut query);
         let connection = query.connection_name();
@@ -407,7 +406,7 @@ impl<M: Model> Builder<M> {
     /// Returns an error when the connection can't be resolved, the query fails, or a row
     /// can't be read into the model.
     #[track_caller]
-    pub fn find_many<K: IntoIterator<Item: Borrow<M::Key> + IntoExpr>>(
+    pub fn find_many<K: IntoIterator<Item: ComparableTo<M::Key>>>(
         &self,
         keys: K,
     ) -> impl Future<Output = Result<Vec<M>>> + Send + use<M, K> {
@@ -662,6 +661,14 @@ impl<M: Model> Builder<M> {
     /// Returns the same errors as [`Builder::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
+        if M::META.key.is_composite() {
+            let error = crate::error::fail(format!(
+                "`chunk_by_id` doesn't support composite keys on `{}`; use `chunk` with `order_by` or `cursor_paginate`",
+                M::META.name
+            ))
+            .at(Location::caller());
+            return Box::pin(futures_util::stream::once(async { Err(error) }));
+        }
         self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.expr()))
     }
 
@@ -673,6 +680,14 @@ impl<M: Model> Builder<M> {
     /// Returns the same errors as [`Self::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id_desc(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
+        if M::META.key.is_composite() {
+            let error = crate::error::fail(format!(
+                "`chunk_by_id_desc` doesn't support composite keys on `{}`; use `chunk` with `order_by` or `cursor_paginate`",
+                M::META.name
+            ))
+            .at(Location::caller());
+            return Box::pin(futures_util::stream::once(async { Err(error) }));
+        }
         self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.expr().desc()))
     }
 

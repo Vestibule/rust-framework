@@ -826,7 +826,7 @@ async fn insert<M: Model>(
     let (row, reader) = insert_row(
         query.model_rows(),
         values,
-        M::META.key.name(),
+        M::META.key.columns(),
         M::META.key.expr(),
         M::META.name,
         location,
@@ -839,13 +839,13 @@ async fn insert<M: Model>(
 }
 
 /// Inserts `values` through `rows`, the query of a model's rows, and reads the new row back by
-/// `key`, the model's key column named `name`.
+/// `key`, the model's key expression over `key_columns`.
 ///
 /// The function names no model, so it compiles once for every model.
 async fn insert_row(
     rows: Builder,
     values: Values,
-    name: &'static str,
+    key_columns: &'static [&'static str],
     key: Expr,
     model: &'static str,
     location: &'static Location<'static>,
@@ -854,12 +854,29 @@ async fn insert_row(
         return rows.insert_returning(&values).await;
     }
 
-    let inserted = match values.get(name).cloned() {
-        Some(inserted) => {
+    let inserted = match key_columns {
+        [name] => match values.get(name).cloned() {
+            Some(inserted) => {
+                rows.insert(values).await?;
+                inserted
+            }
+            None => rows.insert_get_id(values, name).await?.into_expr(),
+        },
+        names => {
+            let parts = names
+                .iter()
+                .map(|name| {
+                    values.get(name).cloned().ok_or_else(|| {
+                        crate::error::fail(format!(
+                            "can't read the new `{model}` back without its key column `{name}`"
+                        ))
+                        .at(location)
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             rows.insert(values).await?;
-            inserted
+            Expr::__row(parts)
         }
-        None => rows.insert_get_id(values, name).await?.into_expr(),
     };
     rows.use_write_connection()
         .filter(key.eq(inserted))
@@ -872,12 +889,12 @@ async fn insert_row(
 fn row<M: Model>(draft: &Draft<M>, left_out: &[&'static str], location: &'static Location<'static>) -> Result<Values> {
     let mut values = draft.values();
     Timestamps::of::<M>().inserting(std::slice::from_mut(&mut values));
-    let key = M::META.key.name();
     let missing = missing_columns::<M>(&values);
     if !missing.is_empty() {
         return Err(crate::error::fail(missing_message(&missing, left_out)).at(location));
     }
-    if values.get(key).is_none()
+    if let Some(key) = M::META.key.single_name()
+        && values.get(key).is_none()
         && let KeySource::Generated(generated) = M::Key::source()
     {
         values = values.set(key, generated);
@@ -889,12 +906,12 @@ fn row<M: Model>(draft: &Draft<M>, left_out: &[&'static str], location: &'static
 /// Returns the required columns that `values` leaves out, including the key when the values must
 /// set it.
 fn missing_columns<M: Model>(values: &Values) -> Vec<&'static Field<M>> {
-    let key = M::META.key.name();
+    let key_columns = M::META.key.columns();
     let key_required = matches!(M::Key::source(), KeySource::Input);
     M::META
         .columns
         .iter()
-        .filter(|field| field.required || (key_required && field.name == key))
+        .filter(|field| field.required || (key_required && key_columns.contains(&field.name)))
         .filter(|field| values.get(field.name).is_none())
         .collect()
 }

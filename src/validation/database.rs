@@ -80,7 +80,7 @@ pub type RouteCondition = for<'r> fn(&'r Request) -> BoxFuture<'r, crate::Result
 pub async fn route_key<P: Model + RouteModel>(request: &Request, parameter: &str) -> crate::Result<<P as Model>::Key> {
     let model: P = request.model(parameter).await?;
 
-    Ok(P::META.key.get(&model).clone())
+    Ok(P::META.key.get(&model))
 }
 
 /// The key column of the `P` that the route parameter names, and its key, for
@@ -93,7 +93,7 @@ fn route_model_key<'r, P: Model + RouteModel>(
 ) -> BoxFuture<'r, crate::Result<(&'static str, Expr)>> {
     Box::pin(async move {
         Ok((
-            P::META.key.name(),
+            P::META.key.column().name(),
             route_key::<P>(request, parameter).await?.into_expr(),
         ))
     })

@@ -1921,11 +1921,11 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
 struct Plan<'a> {
     name: &'static str,
     parent_table: &'static str,
-    parent_key_name: &'static str,
+    parent_key_columns: &'static [&'static str],
     parent_morph: &'static str,
     parent_column: &'static str,
     related_table: &'static str,
-    related_key_name: &'static str,
+    related_key_columns: &'static [&'static str],
     related_key_aggregates: bool,
     related_column: &'static str,
     related_connection: Option<&'static str>,
@@ -2086,7 +2086,8 @@ impl Plan<'_> {
             only_keys(grouped, partition)
         };
 
-        let by_key = of_many.column == self.related_key_name;
+        let related_key = self.related_key_name();
+        let by_key = of_many.column == related_key;
         let mut candidates = self.candidates(of_many);
         if !by_key {
             let values = self.candidates(of_many);
@@ -2106,7 +2107,7 @@ impl Plan<'_> {
             partition,
             column,
         } = candidates;
-        let target_key = col(format!("{}.{}", self.related_table, self.related_key_name));
+        let target_key = col(format!("{}.{}", self.related_table, related_key));
 
         if self.related_key_aggregates {
             let picked = extreme(tied, &partition, key);
@@ -2123,9 +2124,16 @@ impl Plan<'_> {
         let mut ranked = only_keys(tied, &partition);
         ranked.select.columns = vec![key.into(), row_number(vec![partition], order).alias(ROW)];
         let mut first = ranked.wrapped(RANKED).filter(col(format!("{RANKED}.{ROW}")).eq(1));
-        first.select.columns = vec![col(format!("{RANKED}.{}", self.related_key_name)).into()];
+        first.select.columns = vec![col(format!("{RANKED}.{related_key}")).into()];
 
         query.filter(target_key.is_in(first))
+    }
+
+    fn related_key_name(&self) -> &'static str {
+        match self.related_key_columns {
+            [name] => name,
+            _ => panic!("`of_many` requires a related model with a single-column primary key"),
+        }
     }
 
     /// Returns the related rows that `of_many` picks from, under aliases so they don't clash with
@@ -2142,7 +2150,7 @@ impl Plan<'_> {
 
         Candidates {
             query,
-            key: col(format!("{alias}.{}", self.related_key_name)),
+            key: col(format!("{alias}.{}", self.related_key_name())),
             partition,
             column: col(format!("{alias}.{}", of_many.column)),
         }
@@ -2319,7 +2327,7 @@ impl Plan<'_> {
                 Some(chunk_keys),
             );
             let chunk = if per_parent {
-                ranked(chunk, through.clone(), self.related_table, self.related_key_name)
+                ranked(chunk, through.clone(), self.related_table, self.related_key_columns)
             } else {
                 chunk
             };
@@ -2358,7 +2366,7 @@ impl Plan<'_> {
             owners = owners.use_write_connection();
         }
         if let Some(value) = self.correlated_aggregate(&related, &owners.on, &through, aggregate, location)? {
-            if self.parent_column != self.parent_key_name {
+            if self.parent_key_columns != [self.parent_column] {
                 owners.select.group_by = vec![self.parent_column()];
             }
             owners.select.columns = vec![self.parent_column().alias(THROUGH), value.alias(AGGREGATE)];
@@ -2411,11 +2419,11 @@ where
         Plan {
             name: self.name,
             parent_table: P::META.table,
-            parent_key_name: P::META.key.name(),
+            parent_key_columns: P::META.key.columns(),
             parent_morph: P::META.morph,
             parent_column: self.parent_column,
             related_table: N::META.table,
-            related_key_name: N::META.key.name(),
+            related_key_columns: N::META.key.columns(),
             related_key_aggregates: <N::Key as ModelKey>::AGGREGATES,
             related_column: self.related_column,
             related_connection: N::META.connection,
@@ -2801,12 +2809,14 @@ where
 ///
 /// The query numbers the rows of each key in the query's order, then keeps the rows whose
 /// numbers are in range.
-fn ranked(mut query: Builder, through: Expr, related_table: &str, related_key_name: &str) -> Builder {
+fn ranked(mut query: Builder, through: Expr, related_table: &str, related_key_columns: &[&str]) -> Builder {
     let limit = query.select.limit.take();
     let offset = query.select.offset.take().unwrap_or(0);
     let mut order = std::mem::take(&mut query.select.order_by);
     if order.is_empty() {
-        order.push(col(format!("{related_table}.{related_key_name}")).asc());
+        for column in related_key_columns {
+            order.push(col(format!("{related_table}.{column}")).asc());
+        }
     }
     query.select.columns.push(row_number(vec![through], order).alias(ROW));
 

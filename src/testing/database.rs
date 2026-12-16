@@ -216,8 +216,7 @@ impl DatabaseAssertion {
         model: &M,
         expectation: fn(Map<String, Value>) -> Expectation,
     ) -> Self {
-        let key = serde_json::to_value(M::META.key.get(model)).expect("a model's key serializes");
-        let columns = Map::from_iter([(M::META.key.name().to_owned(), key)]);
+        let columns = M::META.key.__json_columns(model);
         let mut assertion = Self::new(application, M::META.table, expectation(columns));
         // Read the connection the model came from, or else its `#[model]` connection, matching model writes...
         assertion.connection = model.__connection().name().or(M::META.connection).map(str::to_owned);

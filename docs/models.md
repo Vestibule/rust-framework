@@ -116,7 +116,7 @@ Laravel infers table, primary key, and column names by convention, so most model
 | --- | --- | --- |
 | Connection | The default connection | `#[model(connection = "directory")]` |
 | Table | The struct's name in snake case, made plural: `BlogPost` is `blog_posts`, and `Category` is `categories` | `#[model(table = "people")]` |
-| Key | The `id` field | `#[key]` on another field |
+| Key | The `id` field | `#[key]` on one or more fields |
 | Column | The field's name | `#[column("is_admin")]` on the field |
 | Route key | The key | `#[model(route_key = "slug")]` |
 
@@ -147,6 +147,28 @@ Laravel determines how new primary keys are generated from the key field's type.
 | `Uuid` | `create` generates a time-ordered version 7 UUID |
 | `Ulid` | `create` generates a ULID |
 | `String` | Must be provided explicitly when creating the model |
+
+#### Composite primary keys
+
+When a table's primary key spans several columns (up to 8), mark each key field with `#[key]`:
+
+```rust
+use laravel::model::{model, update};
+
+#[model]
+pub struct UserSetting {
+    #[key]
+    pub user_id: i64,
+    #[key]
+    pub name: String,
+    pub value: String,
+}
+
+let mut theme = UserSetting::find_or_fail((1, "theme")).await?;
+update!(theme { value: "light" }).await?;
+```
+
+`#[model]` generates a `{Model}Key` struct (such as `UserSettingKey`) that converts from a tuple of its fields, so `find`, `find_or_fail`, `find_many`, and `destroy` accept either a tuple or the key struct. Every key column must be provided when creating a row, and `update!`, `delete`, `fresh`, `refresh`, and `is` match on every key column. Route model binding requires an explicit `#[model(route_key = "..")]` on models with a composite key.
 
 <a name="defining-fields"></a>
 ### Defining fields

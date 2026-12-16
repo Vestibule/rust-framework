@@ -3,7 +3,7 @@
 //! This module holds the values that creates and updates set, `delete`, and the methods that find
 //! a row or create it.
 
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::panic::Location;
 
@@ -14,7 +14,7 @@ use super::create::{CreateBuilder, IntoCreate, IntoRow, PASS_PARENTS};
 use super::lifecycle::{Deleted, Draft, fire};
 use super::query::{__query, key_is, query_of, table_of};
 use super::update::Updates;
-use super::{Column, ColumnsOf, Model};
+use super::{Column, ColumnsOf, ComparableTo, Model};
 use crate::Result;
 use crate::auth::RememberToken;
 use crate::db::{Builder, Condition, IntoExpr, Json, Values};
@@ -571,7 +571,7 @@ async fn delete<M: Model>(model: M, location: &'static Location<'static>) -> Res
 #[doc(hidden)]
 #[track_caller]
 pub fn __destroy<M: Model>(
-    keys: impl IntoIterator<Item: Borrow<M::Key> + IntoExpr>,
+    keys: impl IntoIterator<Item: ComparableTo<M::Key>>,
 ) -> impl Future<Output = Result<u64>> + Send {
     let location = Location::caller();
     let models = __query::<M>().find_many(keys);
@@ -894,5 +894,5 @@ pub(super) fn runs(rows: Vec<Values>) -> Vec<Vec<Values>> {
 }
 
 pub fn key_of<M: Model>(model: &M) -> M::Key {
-    M::META.key.get(model).clone()
+    M::META.key.get(model)
 }

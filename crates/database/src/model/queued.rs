@@ -32,7 +32,7 @@ impl<K: Clone> QueuedKey<K> {
         });
 
         Self {
-            key: M::META.key.get(model).clone(),
+            key: M::META.key.get(model),
             connection,
         }
     }

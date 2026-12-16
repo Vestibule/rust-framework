@@ -764,6 +764,7 @@ impl Compiler<'_> {
                     compiler.order_by(order, false)
                 })?;
             }
+            ExprKind::Row(items) => self.parenthesized(|compiler| compiler.list(items))?,
             ExprKind::Raw(raw) => self.raw(raw)?,
         }
 

@@ -2735,3 +2735,116 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
         &[value(1_i64), text("[0.1,0.2]"), value(0.3_f64), text("%urgent%")],
     );
 }
+
+#[test]
+fn row_values_compile_for_comparisons_and_lists() {
+    let pair = db::expr((col("user_id"), col("name")));
+
+    assert_sql(
+        &sqlite()
+            .table("user_settings")
+            .filter(pair.clone().eq((1_i64, "theme"))),
+        "select * from `user_settings` where (`user_id`, `name`) = (?, ?)",
+        &[value(1_i64), text("theme")],
+    );
+    assert_sql(
+        &sqlite()
+            .table("user_settings")
+            .filter(pair.clone().is_in([(1_i64, "theme"), (2_i64, "language")])),
+        "select * from `user_settings` where (`user_id`, `name`) in ((?, ?), (?, ?))",
+        &[value(1_i64), text("theme"), value(2_i64), text("language")],
+    );
+    assert_sql(
+        &sqlite()
+            .table("user_settings")
+            .filter(pair.clone().is_not_in([(1_i64, "theme")])),
+        "select * from `user_settings` where (`user_id`, `name`) not in ((?, ?))",
+        &[value(1_i64), text("theme")],
+    );
+    assert_sql(
+        &sqlite()
+            .table("user_settings")
+            .filter(pair.clone().is_in(Vec::<(i64, &str)>::new())),
+        "select * from `user_settings` where 0 = 1",
+        &[],
+    );
+
+    let eight = db::expr((
+        col("c1"),
+        col("c2"),
+        col("c3"),
+        col("c4"),
+        col("c5"),
+        col("c6"),
+        col("c7"),
+        col("c8"),
+    ));
+    assert_sql(
+        &sqlite().table("wide").filter(eight.eq((1, 2, 3, 4, 5, 6, 7, 8))),
+        "select * from `wide` where (`c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`, `c8`) = (?, ?, ?, ?, ?, ?, ?, ?)",
+        &[
+            value(1),
+            value(2),
+            value(3),
+            value(4),
+            value(5),
+            value(6),
+            value(7),
+            value(8),
+        ],
+    );
+
+    #[cfg(feature = "database-postgres")]
+    assert_sql(
+        &postgres()
+            .table("user_settings")
+            .filter(pair.is_in([(1_i64, "theme"), (2_i64, "language")])),
+        r#"select * from "user_settings" where ("user_id", "name") in (($1, $2), ($3, $4))"#,
+        &[value(1_i64), text("theme"), value(2_i64), text("language")],
+    );
+}
+
+#[tokio::test]
+async fn row_values_execute_on_sqlite() -> laravel::Result<()> {
+    let conn = sqlite();
+    conn.schema()
+        .create("tags", |table| {
+            table.big_integer("post_id");
+            table.big_integer("tag_id");
+            table.string("label");
+            table.primary(["post_id", "tag_id"]);
+        })
+        .await?;
+    conn.table("tags")
+        .insert([
+            values! { post_id: 1, tag_id: 10, label: "a" },
+            values! { post_id: 1, tag_id: 20, label: "b" },
+            values! { post_id: 2, tag_id: 10, label: "c" },
+        ])
+        .await?;
+
+    let key = db::expr((col("post_id"), col("tag_id")));
+    let single: Vec<String> = conn
+        .table("tags")
+        .filter(key.clone().eq((1, 20)))
+        .pluck("label")
+        .await?;
+    assert_eq!(single, ["b"]);
+
+    let listed: Vec<String> = conn
+        .table("tags")
+        .filter(key.clone().is_in([(1, 10), (2, 10)]))
+        .order_by("label")
+        .pluck("label")
+        .await?;
+    assert_eq!(listed, ["a", "c"]);
+
+    let excluded: Vec<String> = conn
+        .table("tags")
+        .filter(key.is_not_in([(1, 10), (2, 10)]))
+        .pluck("label")
+        .await?;
+    assert_eq!(excluded, ["b"]);
+
+    Ok(())
+}

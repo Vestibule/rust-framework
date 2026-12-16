@@ -27,6 +27,8 @@ mod migrations;
 #[cfg(feature = "database-sqlite")]
 mod model_columns;
 #[cfg(feature = "database-sqlite")]
+mod model_composite_keys;
+#[cfg(feature = "database-sqlite")]
 mod model_databases;
 #[cfg(feature = "database-sqlite")]
 mod model_factories;

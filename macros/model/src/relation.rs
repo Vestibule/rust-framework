@@ -371,7 +371,7 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
-        key: &Column,
+        key: Option<&Column>,
         relations: &[Self],
     ) -> syn::Result<(TokenStream, TokenStream, TokenStream)> {
         let Self {
@@ -742,7 +742,7 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
-        key: &Column,
+        key: Option<&Column>,
         relations: &[Self],
     ) -> syn::Result<TokenStream> {
         let mut definition = self.constructor(model, columns, key, relations)?;
@@ -756,7 +756,7 @@ impl Relation {
         let related = &self.related;
         let column = match column {
             Some(column) => column.to_token_stream(),
-            None => quote!(<#related as ::laravel::model::Model>::META.key),
+            None => quote!(<#related as ::laravel::model::Model>::META.key.column()),
         };
         let aggregate = if *max { quote!(max) } else { quote!(min) };
         let of_many = quote_spanned!(column.span()=> ::laravel::model::OfMany::#aggregate::<#related, _>(#column));
@@ -769,7 +769,7 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
-        key: &Column,
+        key: Option<&Column>,
         relations: &[Self],
     ) -> syn::Result<TokenStream> {
         let Self { ident, ty, related, .. } = self;
@@ -817,7 +817,15 @@ impl Relation {
                         .ok_or_else(|| {
                             syn::Error::new_spanned(local, format!("no field is named `{}`", local.value()))
                         })?,
-                    None => key,
+                    None => key.ok_or_else(|| {
+                        syn::Error::new_spanned(
+                            ident,
+                            format!(
+                                "`#[{}]` on a model with a composite key needs an explicit `local_key = \"..\"`",
+                                self.kind.attribute()
+                            ),
+                        )
+                    })?,
                 };
                 let foreign = match self.option("foreign_key") {
                     Some(foreign) => syntax::field_ident(foreign)?,
@@ -892,14 +900,23 @@ impl Relation {
                     _ => self.join_table(&foreign_join_key, &related_join_key, &parent, &related_name)?,
                 };
                 let model_trait = quote!(::laravel::model::Model);
+                let key = key.ok_or_else(|| {
+                    syn::Error::new_spanned(
+                        ident,
+                        format!(
+                            "`#[{}]` requires a model with a single-column key",
+                            self.kind.attribute()
+                        ),
+                    )
+                })?;
                 let key_ident = &key.ident;
                 quote! {
                     ::laravel::model::Definition::<#model, #related, <#model as #model_trait>::Key, #ty>::belongs_to_many(
                         #name,
                         #table,
-                        <#model as #model_trait>::META.key.name(),
+                        <#model as #model_trait>::META.key.column().name(),
                         |__laravel_model| ::core::option::Option::Some(&__laravel_model.#key_ident),
-                        <#related as #model_trait>::META.key.name(),
+                        <#related as #model_trait>::META.key.column().name(),
                         #field,
                     )
                 }
@@ -955,9 +972,13 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
+        has_route_key: bool,
     ) -> syn::Result<Option<(TokenStream, TokenStream)>> {
         // A relation that picks one of many rows doesn't say which rows a parent owns...
         if self.kind == Kind::MorphTo || self.of_many.is_some() {
+            return Ok(None);
+        }
+        if self.kind != Kind::BelongsTo && !has_route_key {
             return Ok(None);
         }
         let field = self.ident.unraw().to_string();
@@ -1026,7 +1047,7 @@ impl Relation {
                 let owner = syntax::field_ident(owner)?;
                 quote!(#related::#owner)
             }
-            None => quote!(<#related as ::laravel::model::Model>::META.key),
+            None => quote!(<#related as ::laravel::model::Model>::META.key.column()),
         })
     }
 

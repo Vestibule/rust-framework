@@ -57,6 +57,9 @@ pub(crate) fn expand(item: ItemEnum) -> syn::Result<TokenStream> {
     let names = variants
         .iter()
         .map(|(_, ty)| quote_spanned!(ty.span()=> <#ty as #model>::META.morph));
+    let single_keys = variants
+        .iter()
+        .map(|(_, ty)| quote_spanned!(ty.span()=> const _: () = { let _ = <#ty as #model>::META.key.column(); };));
     let impls = variants.iter().map(|(variant, ty): &(_, &Type)| {
         quote_spanned! {ty.span()=>
             impl ::laravel::model::Variant<#ty> for #name {}
@@ -119,6 +122,7 @@ pub(crate) fn expand(item: ItemEnum) -> syn::Result<TokenStream> {
         }
 
         const _: () = ::laravel::model::__distinct_morphs(&[#(#names),*]);
+        #(#single_keys)*
 
         #(#impls)*
     })

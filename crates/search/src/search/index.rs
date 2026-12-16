@@ -39,7 +39,7 @@ impl Index {
         Self {
             name: format!("{}{}", Settings::current().prefix, M::__INDEX),
             model: M::META.name,
-            key: M::META.key.name(),
+            key: M::META.key.column().name(),
             key_kind: M::__KEY,
             fields: M::__FIELDS,
             dimensions: M::__DIMENSIONS,
@@ -268,7 +268,7 @@ pub struct Document {
 impl Document {
     pub(crate) fn of<M: Searchable>(model: &M) -> Result<Self> {
         Ok(Self {
-            key: key_json::<M>(M::META.key.get(model))?,
+            key: key_json::<M>(&M::META.key.get(model))?,
             fields: model.__fields(),
         })
     }

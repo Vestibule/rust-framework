@@ -3061,28 +3061,32 @@ async fn row_value_distinct_executes_with_nulls_on_sqlite() -> laravel::Result<(
     Ok(())
 }
 
-#[cfg(feature = "database-mysql")]
 #[test]
-fn row_value_distinct_rejects_unmatched_rows_on_mysql_and_mariadb() {
+fn row_value_distinct_rejects_unmatched_rows_across_dialects() {
     let pair = db::expr((col("user_id"), col("name")));
+    let connections = [
+        sqlite(),
+        #[cfg(feature = "database-postgres")]
+        postgres(),
+        #[cfg(feature = "database-mysql")]
+        mysql(),
+        #[cfg(feature = "database-mysql")]
+        mariadb(),
+    ];
 
-    for conn in [mysql(), mariadb()] {
+    for conn in connections {
         for condition in [
             pair.clone().is_distinct_from(1_i64),
             !pair.clone().is_distinct_from(1_i64),
             pair.clone().is_distinct_from(None::<i64>),
+            !pair.clone().is_distinct_from(None::<i64>),
             col("user_id").is_distinct_from((1_i64, "theme")),
             pair.clone().is_distinct_from((1_i64, "theme", 2_i64)),
+            db::Expr::__row(vec![]).is_distinct_from(db::Expr::__row(vec![])),
         ] {
-            let error = conn
-                .table("user_settings")
-                .filter(condition)
-                .to_sql()
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("MySQL and MariaDB require matching row values for `is_distinct_from`"),
-                "unexpected error: {error}"
+            assert_error(
+                &conn.table("user_settings").filter(condition),
+                "`is_distinct_from` requires matching non-empty row values",
             );
         }
     }

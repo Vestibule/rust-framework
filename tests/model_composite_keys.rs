@@ -127,6 +127,27 @@ pub struct StampedFlag {
     pub updated_at: Timestamp,
 }
 
+#[model(table = "sensor_readings")]
+#[derive(PartialEq)]
+pub struct SensorReading {
+    #[key]
+    pub sensor_id: i64,
+    #[key]
+    pub created_at: Timestamp,
+    pub reading: i64,
+}
+
+#[model(table = "camel_entries")]
+#[derive(PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CamelEntry {
+    #[key]
+    pub org_id: i64,
+    #[key]
+    pub entry_key: String,
+    pub display_name: String,
+}
+
 #[model(table = "unroutable_parents")]
 #[derive(PartialEq)]
 pub struct UnroutableParent {
@@ -583,6 +604,24 @@ async fn create_tables() -> laravel::Result<()> {
             table.string("type");
             table.big_integer("value");
             table.primary(["tenant_id", "type"]);
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
+        .create("sensor_readings", |table| {
+            table.big_integer("sensor_id");
+            table.timestamp("created_at");
+            table.big_integer("reading");
+            table.primary(["sensor_id", "created_at"]);
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
+        .create("camel_entries", |table| {
+            table.big_integer("org_id");
+            table.string("entry_key");
+            table.string("display_name");
+            table.primary(["org_id", "entry_key"]);
         })
         .await?;
 
@@ -1707,6 +1746,105 @@ async fn timestamps_are_set_and_updated_for_composite_key_models() -> laravel::R
         assert!(reloaded_dark.enabled);
         assert_eq!(reloaded_dark.created_at, created_time);
         assert_eq!(reloaded_dark.updated_at, created_time);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn composite_key_with_created_at_timestamp_is_populated_and_addressable() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+
+        let first_time: Timestamp = "2026-11-04T08:00:00Z".parse().unwrap();
+        let second_time: Timestamp = "2026-11-04T08:05:00Z".parse().unwrap();
+
+        app.travel_to(first_time);
+        let mut first = create!(SensorReading {
+            sensor_id: 1,
+            reading: 42,
+        })
+        .await?;
+        assert_eq!(first.created_at, first_time);
+
+        app.travel_to(second_time);
+        let second = create!(SensorReading {
+            sensor_id: 1,
+            reading: 55,
+        })
+        .await?;
+        assert_eq!(second.created_at, second_time);
+
+        assert_eq!(SensorReading::find_or_fail((1, first_time)).await?, first);
+        assert_eq!(SensorReading::find((1, second_time)).await?, Some(second.clone()));
+
+        update!(first { reading: 99 }).await?;
+        assert_eq!(SensorReading::find_or_fail((1, first_time)).await?.reading, 99);
+        assert_eq!(SensorReading::find_or_fail((1, second_time)).await?.reading, 55);
+
+        first.delete().await?;
+        assert_eq!(SensorReading::find((1, first_time)).await?, None);
+        assert_eq!(SensorReading::find((1, second_time)).await?, Some(second));
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn composite_key_model_with_serde_rename_all_round_trips_json_and_queued_key() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+
+        let alpha = create!(CamelEntry {
+            org_id: 7,
+            entry_key: "alpha",
+            display_name: "Alpha Entry",
+        })
+        .await?;
+        let beta = create!(CamelEntry {
+            org_id: 7,
+            entry_key: "beta",
+            display_name: "Beta Entry",
+        })
+        .await?;
+
+        let serialized = serde_json::to_value(&alpha).unwrap();
+        assert_eq!(
+            serialized,
+            json!({
+                "orgId": 7,
+                "entryKey": "alpha",
+                "displayName": "Alpha Entry",
+            })
+        );
+        let deserialized: CamelEntry = serde_json::from_value(serialized).unwrap();
+        assert_eq!(deserialized, alpha);
+        assert!(deserialized.is(&alpha));
+        assert!(alpha.is(&deserialized));
+        assert!(deserialized.is_not(&beta));
+
+        app.assert_model_exists(&deserialized).await;
+
+        let queued = laravel_database::model::QueuedKey::of(&alpha);
+        assert_eq!(queued, laravel_database::model::QueuedKey::of(&deserialized));
+        let queued_json = serde_json::to_value(&queued).unwrap();
+        let restored: laravel_database::model::QueuedKey<CamelEntryKey> = serde_json::from_value(queued_json).unwrap();
+        assert_eq!(restored, queued);
+
+        let named = laravel_database::model::QueuedKey {
+            key: queued.key,
+            connection: Some("replica".into()),
+        };
+        let named_json = serde_json::to_value(&named).unwrap();
+        let restored_named: laravel_database::model::QueuedKey<CamelEntryKey> =
+            serde_json::from_value(named_json).unwrap();
+        assert_eq!(restored_named, named);
 
         Ok(())
     })

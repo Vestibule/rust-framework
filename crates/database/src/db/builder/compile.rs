@@ -529,11 +529,14 @@ impl Compiler<'_> {
     /// element-wise.
     fn distinct(&mut self, left: &Expr, right: &Expr, negated: bool) -> Result<()> {
         let mysql = matches!(self.driver, Driver::MySql | Driver::MariaDb);
-        if mysql {
-            match (&left.0, &right.0) {
-                (ExprKind::Row(left_items), ExprKind::Row(right_items))
-                    if left_items.len() == right_items.len() && !left_items.is_empty() =>
-                {
+        match (&left.0, &right.0) {
+            (ExprKind::Row(left_items), ExprKind::Row(right_items)) => {
+                if left_items.is_empty() || left_items.len() != right_items.len() {
+                    return Err(crate::error::fail(
+                        "`is_distinct_from` requires matching non-empty row values",
+                    ));
+                }
+                if mysql {
                     let separator = if negated { " and " } else { " or " };
                     let write_items = |compiler: &mut Self| -> Result<()> {
                         for (index, (left_item, right_item)) in left_items.iter().zip(right_items).enumerate() {
@@ -548,13 +551,13 @@ impl Compiler<'_> {
                         write_items(self)
                     };
                 }
-                (ExprKind::Row(_), _) | (_, ExprKind::Row(_)) => {
-                    return Err(crate::error::fail(
-                        "MySQL and MariaDB require matching row values for `is_distinct_from`",
-                    ));
-                }
-                _ => {}
             }
+            (ExprKind::Row(_), _) | (_, ExprKind::Row(_)) => {
+                return Err(crate::error::fail(
+                    "`is_distinct_from` requires matching non-empty row values",
+                ));
+            }
+            _ => {}
         }
         if right.is_null_value() {
             return self.is_null(left, !negated);

@@ -268,6 +268,9 @@ pub fn __stamp<T: From<Timestamp>>(now: Timestamp) -> T {
 /// A `Newtype` over one of these types can also be a key, and gets
 /// its value the same way as the type it wraps. The newtype must also implement `Eq`, `Hash`,
 /// `Display`, and `Deserialize`.
+///
+/// When multiple fields are marked `#[key]`, `#[model]` generates a `{Model}Key` struct and
+/// implements `ModelKey` for it.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be a model key",
     label = "expected an integer, `Uuid`, `Ulid`, or `String` key",

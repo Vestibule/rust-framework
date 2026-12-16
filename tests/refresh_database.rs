@@ -57,7 +57,6 @@ fn files(root: &TempDir) -> Vec<String> {
                 .to_string_lossy()
                 .into_owned()
         })
-        .filter(|name| name.ends_with(".sqlite"))
         .collect();
     files.sort();
     files
@@ -546,4 +545,336 @@ fn on_sqlite_writes_outside_the_transaction_join_the_tests_transaction() -> lara
         assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
         Ok(())
     })
+}
+
+#[test]
+fn a_test_that_ends_closes_its_sqlite_connection_before_giving_its_database_back() -> laravel::Result<()> {
+    let root = TempDir::new("refresh-handoff");
+    let url = sqlite(&root);
+
+    for _ in 0..5 {
+        test({
+            let root = &root;
+            let url = url.clone();
+            async move || {
+                let app = application(&url, users());
+                database(&app)
+                    .await?
+                    .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+                    .insert()
+                    .await?;
+                drop(app);
+                assert_eq!(files(root), ["database_unit_1.sqlite"]);
+
+                // As `cargo test` does when tests run in parallel, start the next test on another
+                // thread before this test's single-threaded runtime drops.
+                std::thread::spawn(move || {
+                    test(async move || {
+                        let next = application(&url, users());
+                        assert_eq!(count(&next, "SELECT COUNT(*) FROM users").await?, 0);
+                        database(&next)
+                            .await?
+                            .query("INSERT INTO users (email) VALUES ('abigail@laravel.com')")
+                            .insert()
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .join()
+                .expect("the next test thread shouldn't panic")
+            }
+        })?;
+    }
+
+    assert_eq!(files(&root), ["database_unit_1.sqlite"]);
+    Ok(())
+}
+
+#[test]
+fn handles_that_outlive_the_application_keep_the_sqlite_test_database_locked_until_closed() -> laravel::Result<()> {
+    use futures_util::StreamExt as _;
+
+    let root = TempDir::new("refresh-outliving-handles");
+    let url = sqlite(&root);
+
+    // Case 1: a `Connection` handle outlives `Application`.
+    test(async || {
+        let app = application(&url, users());
+        let connection = database(&app).await?;
+        connection
+            .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+            .insert()
+            .await?;
+        drop(app);
+
+        // While `connection` still exists, another test must get its own slot rather than race slot 1.
+        let concurrent_url = url.clone();
+        std::thread::spawn(move || {
+            test(async move || {
+                let other = application(&concurrent_url, users());
+                assert_eq!(count(&other, "SELECT COUNT(*) FROM users").await?, 0);
+                Ok(())
+            })
+        })
+        .join()
+        .expect("the concurrent test thread shouldn't panic")?;
+        assert!(files(&root).contains(&"database_unit_2.sqlite".to_owned()));
+        std::fs::remove_file(root.join("database_unit_2.sqlite"))?;
+
+        drop(connection);
+        assert_eq!(files(&root), ["database_unit_1.sqlite"]);
+
+        // Once `connection` drops, slot 1 is closed and ready for immediate reuse before this runtime ends.
+        let reuse_url = url.clone();
+        std::thread::spawn(move || {
+            test(async move || {
+                let reused = application(&reuse_url, users());
+                assert_eq!(count(&reused, "SELECT COUNT(*) FROM users").await?, 0);
+                Ok(())
+            })
+        })
+        .join()
+        .expect("the reuse test thread shouldn't panic")?;
+        assert_eq!(files(&root), ["database_unit_1.sqlite"]);
+        Ok(())
+    })?;
+
+    // Case 2: a streaming cursor (`Lease`) outlives both `Application` and `Connection`.
+    let cursor_root = TempDir::new("refresh-outliving-cursor");
+    let url = sqlite(&cursor_root);
+    test(async || {
+        let app = application(&url, users());
+        let connection = database(&app).await?;
+        connection
+            .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+            .insert()
+            .await?;
+        let mut stream = connection
+            .query(
+                "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 400) SELECT x FROM cnt",
+            )
+            .cursor();
+        drop(connection);
+        assert!(stream.next().await.transpose()?.is_some());
+        drop(app);
+
+        // Both `Application` and `Connection` are gone; only `stream`'s lease holds the SQLite connection.
+        let concurrent_url = url.clone();
+        std::thread::spawn(move || {
+            test(async move || {
+                let other = application(&concurrent_url, users());
+                assert_eq!(count(&other, "SELECT COUNT(*) FROM users").await?, 0);
+                Ok(())
+            })
+        })
+        .join()
+        .expect("the concurrent test thread shouldn't panic")?;
+        assert!(files(&cursor_root).contains(&"database_unit_2.sqlite".to_owned()));
+        std::fs::remove_file(cursor_root.join("database_unit_2.sqlite"))?;
+
+        drop(stream);
+        assert_eq!(files(&cursor_root), ["database_unit_1.sqlite"]);
+
+        let reuse_url = url.clone();
+        std::thread::spawn(move || {
+            test(async move || {
+                let reused = application(&reuse_url, users());
+                assert_eq!(count(&reused, "SELECT COUNT(*) FROM users").await?, 0);
+                Ok(())
+            })
+        })
+        .join()
+        .expect("the reuse test thread shouldn't panic")?;
+        assert_eq!(files(&cursor_root), ["database_unit_1.sqlite"]);
+        Ok(())
+    })?;
+
+    // Case 3: an uncommitted `Transaction` outlives `Application` (dropping `tx.connection` /
+    // `Entry` before `tx.level` / `Lease`, so `PoolState.slot` keeps slot 1 locked until closed).
+    let tx_root = TempDir::new("refresh-outliving-transaction");
+    let url = sqlite(&tx_root);
+    test(async || {
+        let app = application(&url, users());
+        let mut tx = database(&app).await?.begin().await?;
+        tx.query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+            .insert()
+            .await?;
+        drop(app);
+
+        // `Application` is gone; `tx` still holds the uncommitted savepoint and physical connection.
+        let concurrent_url = url.clone();
+        std::thread::spawn(move || {
+            test(async move || {
+                let other = application(&concurrent_url, users());
+                assert_eq!(count(&other, "SELECT COUNT(*) FROM users").await?, 0);
+                Ok(())
+            })
+        })
+        .join()
+        .expect("the concurrent test thread shouldn't panic")?;
+        assert!(files(&tx_root).contains(&"database_unit_2.sqlite".to_owned()));
+        std::fs::remove_file(tx_root.join("database_unit_2.sqlite"))?;
+
+        drop(tx);
+        assert_eq!(files(&tx_root), ["database_unit_1.sqlite"]);
+
+        let reuse_url = url.clone();
+        std::thread::spawn(move || {
+            test(async move || {
+                let reused = application(&reuse_url, users());
+                assert_eq!(count(&reused, "SELECT COUNT(*) FROM users").await?, 0);
+                Ok(())
+            })
+        })
+        .join()
+        .expect("the reuse test thread shouldn't panic")?;
+        assert_eq!(files(&tx_root), ["database_unit_1.sqlite"]);
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn claiming_a_sqlite_test_database_waits_for_a_transient_writer_instead_of_failing_on_lock_upgrade()
+-> laravel::Result<()> {
+    let root = TempDir::new("refresh-claim-busy");
+    let url = sqlite(&root);
+
+    // Build slot 1 once so the next test claims the existing `refreshed_database` row.
+    test(async || {
+        let app = application(&url, users());
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
+        Ok(())
+    })?;
+
+    let slot_path = root.join("database_unit_1.sqlite");
+    let slot_url = format!("sqlite://{}", slot_path.display());
+    let locked = Arc::new(std::sync::Barrier::new(2));
+    let locked_writer = Arc::clone(&locked);
+    let writer_rolled_back = Arc::new(AtomicBool::new(false));
+    let writer_rolled_back_flag = Arc::clone(&writer_rolled_back);
+
+    let writer = std::thread::spawn(move || -> laravel::Result<()> {
+        test(async move || {
+            let manager = DatabaseManager::new(&laravel::config::database::Database::default(), "/tmp");
+            let conn = manager.connect(laravel::config::database::ConnectionConfig::new(slot_url))?;
+            let tx = conn.begin().await?;
+            locked_writer.wait();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            writer_rolled_back_flag.store(true, Ordering::Release);
+            tx.rollback().await?;
+            conn.close().await;
+            Ok(())
+        })
+    });
+
+    let claimed = test(async || {
+        locked.wait();
+        let app = application(&url, users());
+        app.boot().await?;
+        assert!(writer_rolled_back.load(Ordering::Acquire));
+        database(&app)
+            .await?
+            .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+            .insert()
+            .await?;
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 1);
+        Ok(())
+    });
+    writer.join().expect("the transient writer thread shouldn't panic")?;
+    claimed
+}
+
+#[test]
+fn dropping_an_unfinished_cursor_after_committed_wal_writes_checkpoints_and_removes_sidecar_files()
+-> laravel::Result<()> {
+    use futures_util::StreamExt as _;
+
+    let root = TempDir::new("refresh-interrupted-wal-checkpoint");
+    let url = sqlite(&root);
+
+    test(async || {
+        let app = application(&url, users());
+        let connection = database(&app).await?;
+        connection
+            .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+            .insert()
+            .await?;
+        // Commit the test transaction so unbackfilled frames live in the `-wal` file.
+        connection.query("COMMIT").unprepared().await?;
+        assert!(root.join("database_unit_1.sqlite-wal").exists());
+
+        let mut stream = connection
+            .query(
+                "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 400) SELECT x FROM cnt",
+            )
+            .cursor();
+        assert!(stream.next().await.transpose()?.is_some());
+        drop(stream);
+        drop(connection);
+        drop(app);
+        Ok(())
+    })?;
+
+    assert_eq!(files(&root), ["database_unit_1.sqlite"]);
+
+    test(async || {
+        let app = application(&url, users());
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
+        Ok(())
+    })?;
+
+    assert_eq!(files(&root), ["database_unit_1.sqlite"]);
+    Ok(())
+}
+
+#[test]
+fn parallel_sqlite_tests_share_and_reuse_slots_without_locking_errors() -> laravel::Result<()> {
+    let root = TempDir::new("refresh-parallel-race");
+    let url = sqlite(&root);
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+
+    std::thread::scope(|scope| -> laravel::Result<()> {
+        let handles: Vec<_> = (0..4)
+            .map(|worker| {
+                let url = url.clone();
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || -> laravel::Result<()> {
+                    barrier.wait();
+                    for round in 0..10 {
+                        laravel::testing::__run(async {
+                            let app = application(&url, users());
+                            let email = format!("worker-{worker}-{round}@laravel.com");
+                            laravel::db::query!(&database(&app).await?, "INSERT INTO users (email) VALUES ({email})")
+                                .insert()
+                                .await?;
+                            assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 1);
+                            Ok::<_, laravel::Error>(())
+                        })?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("worker thread shouldn't panic")?;
+        }
+        Ok(())
+    })?;
+
+    let created = files(&root);
+    assert!(!created.is_empty(), "expected at least one SQLite slot file");
+    assert!(
+        created.len() <= 4,
+        "expected at most 4 SQLite slot files for 4 workers, got {created:?}"
+    );
+    assert!(
+        created
+            .iter()
+            .all(|name| std::path::Path::new(name).extension() == Some(std::ffi::OsStr::new("sqlite"))),
+        "expected only `.sqlite` files with no leftover `-wal` or `-shm` sidecars, got {created:?}"
+    );
+    Ok(())
 }

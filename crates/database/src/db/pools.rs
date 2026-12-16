@@ -16,6 +16,7 @@ use crate::{Error, Result};
 
 use super::Entry;
 use super::driver::{DatabaseError, DriverConn, DriverOptions};
+use super::migrations::refresh::Slot;
 use super::routing::RoutingState;
 
 /// How long a pooled connection may sit idle before it's pinged on checkout.
@@ -64,11 +65,24 @@ struct IdleConn {
 
 struct PoolState {
     idle: Vec<IdleConn>,
-    /// Connections currently checked out as [`Lease`]s.
+    /// Connections currently checked out as [`Lease`]s or in transit during [`Pool::acquire`].
     checked_out: usize,
-    /// Connections currently closing asynchronously.
+    /// Connections currently closing asynchronously or synchronously.
     in_flight_closes: usize,
     closed: bool,
+    /// Keeps a borrowed test database slot locked until the pool is closed and every connection
+    /// opened from it has finished closing.
+    slot: Option<Arc<Slot>>,
+}
+
+impl PoolState {
+    fn is_drained(&self) -> bool {
+        self.closed && self.idle.is_empty() && self.checked_out == 0 && self.in_flight_closes == 0
+    }
+
+    fn take_drained_slot(&mut self) -> Option<Arc<Slot>> {
+        self.is_drained().then(|| self.slot.take()).flatten()
+    }
 }
 
 /// A single-host connection pool managing [`DriverConn`] instances directly.
@@ -82,6 +96,7 @@ pub(crate) struct Pool {
     ping_idle_after: Duration,
     ping_timeout: Duration,
     test_pinned: bool,
+    sync_sqlite_close: bool,
     pg_checkout_savepoint: bool,
     sqlite_in_memory: bool,
     permits: Arc<Semaphore>,
@@ -100,7 +115,9 @@ impl Pool {
         idle_timeout: Option<Duration>,
         max_lifetime: Option<Duration>,
         test_pinned: bool,
+        slot: Option<Arc<Slot>>,
     ) -> Arc<Self> {
+        let sync_sqlite_close = test_pinned || slot.is_some();
         let pg_checkout_savepoint = test_pinned && options.driver() == Driver::Postgres;
         #[cfg(feature = "database-sqlite")]
         let sqlite_in_memory =
@@ -117,6 +134,7 @@ impl Pool {
             ping_idle_after: PING_IDLE_AFTER,
             ping_timeout: PING_TIMEOUT,
             test_pinned,
+            sync_sqlite_close,
             pg_checkout_savepoint,
             sqlite_in_memory,
             permits: Arc::new(Semaphore::new(max_connections as usize)),
@@ -125,6 +143,7 @@ impl Pool {
                 checked_out: 0,
                 in_flight_closes: 0,
                 closed: false,
+                slot,
             }),
             drained: Notify::new(),
         });
@@ -153,8 +172,7 @@ impl Pool {
     }
 
     fn is_drained(&self) -> bool {
-        let state = self.state();
-        state.closed && state.idle.is_empty() && state.checked_out == 0 && state.in_flight_closes == 0
+        self.state().is_drained()
     }
 
     fn is_expired(&self, entry: &IdleConn, now: Moment) -> bool {
@@ -168,62 +186,98 @@ impl Pool {
     }
 
     fn finish_closes(&self, count: usize) {
-        let notify = {
+        let (notify, released_slot) = {
             let mut state = self.state();
             state.in_flight_closes = state.in_flight_closes.saturating_sub(count);
-            state.closed && state.checked_out == 0 && state.in_flight_closes == 0
+            let notify = state.is_drained();
+            let slot = state.take_drained_slot();
+            (notify, slot)
         };
+        drop(released_slot);
         if notify {
             self.drained.notify_waiters();
         }
     }
 
-    fn spawn_close(self: &Arc<Self>, conns: Vec<DriverConn>) {
+    fn spawn_close(self: &Arc<Self>, mut conns: Vec<DriverConn>) {
         if conns.is_empty() {
             return;
         }
+        if self.sync_sqlite_close {
+            let total = conns.len();
+            conns = conns.into_iter().filter_map(DriverConn::close_blocking).collect();
+            let closed_now = total - conns.len();
+            if closed_now > 0 {
+                self.finish_closes(closed_now);
+            }
+            if conns.is_empty() {
+                return;
+            }
+        }
         let count = conns.len();
+        let task = SpawnedClose {
+            conns,
+            pool: Arc::clone(self),
+            count,
+        };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let pool = Arc::clone(self);
-            runtime.spawn(async move {
-                join_all(conns.into_iter().map(DriverConn::close)).await;
-                pool.finish_closes(count);
-            });
+            runtime.spawn(task.run());
         } else {
-            drop(conns);
-            self.finish_closes(count);
+            drop(task);
         }
     }
 
-    fn close_in_background(self: &Arc<Self>, conn: DriverConn) {
-        self.state().in_flight_closes += 1;
-        self.spawn_close(vec![conn]);
-    }
-
     fn retire(self: &Arc<Self>) {
-        let to_close = {
+        let (to_close, released_slot) = {
             let mut state = self.state();
             state.closed = true;
             self.permits.close();
             let conns: Vec<DriverConn> = state.idle.drain(..).map(|entry| entry.conn).collect();
             state.in_flight_closes += conns.len();
-            conns
+            let slot = state.take_drained_slot();
+            (conns, slot)
         };
         self.spawn_close(to_close);
+        drop(released_slot);
         self.drained.notify_waiters();
     }
 
     async fn close(&self) {
+        struct ClosingGuard<'a> {
+            pool: &'a Pool,
+            count: usize,
+        }
+
+        impl Drop for ClosingGuard<'_> {
+            fn drop(&mut self) {
+                if self.count > 0 {
+                    self.pool.finish_closes(self.count);
+                }
+            }
+        }
+
         self.permits.close();
         loop {
-            let (to_close, waiting) = {
+            let (to_close, waiting, released_slot) = {
                 let mut state = self.state();
                 state.closed = true;
                 let conns: Vec<DriverConn> = state.idle.drain(..).map(|entry| entry.conn).collect();
-                (conns, state.checked_out > 0 || state.in_flight_closes > 0)
+                state.in_flight_closes += conns.len();
+                let waiting = state.checked_out > 0 || state.in_flight_closes > 0;
+                let slot = state.take_drained_slot();
+                (conns, waiting, slot)
             };
+            drop(released_slot);
             if !to_close.is_empty() {
+                let mut guard = ClosingGuard {
+                    pool: self,
+                    count: to_close.len(),
+                };
                 join_all(to_close.into_iter().map(DriverConn::close)).await;
+                let count = std::mem::replace(&mut guard.count, 0);
+                drop(guard);
+                self.finish_closes(count);
+                continue;
             }
             if !waiting {
                 break;
@@ -231,7 +285,7 @@ impl Pool {
             let notified = self.drained.notified();
             {
                 let state = self.state();
-                if state.checked_out == 0 && state.in_flight_closes == 0 {
+                if state.checked_out == 0 && state.in_flight_closes == 0 && state.idle.is_empty() {
                     continue;
                 }
             }
@@ -268,7 +322,7 @@ impl Pool {
             .map_err(|_| DatabaseError::PoolTimedOut)?
             .map_err(|_| DatabaseError::PoolClosed)?;
 
-        loop {
+        let reservation = loop {
             let now = Moment::now();
             let (popped, stale) = {
                 let mut state = self.state();
@@ -278,32 +332,37 @@ impl Pool {
                 let mut stale = Vec::new();
                 let popped = loop {
                     let Some(entry) = state.idle.pop() else {
+                        state.checked_out += 1;
                         break None;
                     };
                     if entry.conn.is_closed() || self.is_expired(&entry, now) {
                         stale.push(entry.conn);
                         continue;
                     }
+                    state.checked_out += 1;
                     break Some(entry);
                 };
                 state.in_flight_closes += stale.len();
                 (popped, stale)
             };
-            self.spawn_close(stale);
 
-            let Some(mut entry) = popped else {
-                break;
+            let Some(entry) = popped else {
+                let reservation = ConnectReservation::new(self);
+                self.spawn_close(stale);
+                break reservation;
             };
+            let mut conn = PendingConn::new(self, entry.conn);
+            self.spawn_close(stale);
 
             // Roll back a dropped transaction before the checkout reset, whose release would keep its writes.
             if let Some(depth) = entry.pending_rollback_to {
                 if depth == 0 {
                     // Roll back in place so closing doesn't destroy a private in-memory SQLite database.
-                    let _ = entry.conn.execute_simple("ROLLBACK").await;
+                    let _ = conn.execute_simple("ROLLBACK").await;
                 } else {
                     let sql = super::transaction::rollback_savepoint_sql(depth);
-                    if entry.conn.execute_simple(&sql).await.is_err() {
-                        self.close_in_background(entry.conn);
+                    if conn.execute_simple(&sql).await.is_err() {
+                        drop(conn);
                         if self.test_pinned {
                             return Err(DatabaseError::Protocol(
                                 "failed to roll back abandoned transaction on pinned test connection".into(),
@@ -315,22 +374,22 @@ impl Pool {
             }
 
             if self.pg_checkout_savepoint && entry.needs_checkout_reset {
-                if entry.conn.execute_simple(CHECKOUT_RELEASE).await.is_err() {
-                    let _ = entry.conn.execute_simple(CHECKOUT_ROLLBACK).await;
+                if conn.execute_simple(CHECKOUT_RELEASE).await.is_err() {
+                    let _ = conn.execute_simple(CHECKOUT_ROLLBACK).await;
                 }
-                let _ = entry.conn.execute_simple(CHECKOUT_SAVEPOINT).await;
+                let _ = conn.execute_simple(CHECKOUT_SAVEPOINT).await;
             }
 
             if !self.test_pinned && entry.idle_since.elapsed(now) > self.ping_idle_after {
                 let ping_deadline = (tokio::time::Instant::now() + self.ping_timeout).min(deadline);
-                match tokio::time::timeout_at(ping_deadline, entry.conn.ping()).await {
+                match tokio::time::timeout_at(ping_deadline, conn.ping()).await {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) => {
-                        self.close_in_background(entry.conn);
+                        drop(conn);
                         continue;
                     }
                     Err(_) => {
-                        self.close_in_background(entry.conn);
+                        drop(conn);
                         if ping_deadline >= deadline || tokio::time::Instant::now() >= deadline {
                             return Err(DatabaseError::PoolTimedOut);
                         }
@@ -339,17 +398,30 @@ impl Pool {
                 }
             }
 
-            return Ok(self.checkout(entry.conn, entry.created_at, permit));
-        }
+            if self.is_closed() {
+                return Err(DatabaseError::PoolClosed);
+            }
+
+            return Ok(conn.checkout(entry.created_at, permit));
+        };
 
         let options = self.connect_options(deadline).await?;
-        let mut conn = DriverConn::connect(&options, deadline).await?;
+        let raw_conn = DriverConn::connect(&options, deadline, self.sync_sqlite_close).await?;
+        let mut conn = reservation.into_pending(raw_conn);
+        if self.is_closed() {
+            return Err(DatabaseError::PoolClosed);
+        }
         let setup = tokio::time::timeout_at(deadline, async {
             for statement in self.init_sql.iter() {
                 conn.execute_simple(statement.as_str()).await?;
             }
             if self.test_pinned {
-                conn.execute_simple("BEGIN").await?;
+                let begin = if self.options.driver() == Driver::Sqlite && !conn.is_read_only_sqlite() {
+                    "BEGIN IMMEDIATE"
+                } else {
+                    "BEGIN"
+                };
+                conn.execute_simple(begin).await?;
             }
             if self.pg_checkout_savepoint {
                 conn.execute_simple(CHECKOUT_SAVEPOINT).await?;
@@ -359,22 +431,15 @@ impl Pool {
         .await;
         match setup {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                self.close_in_background(conn);
-                return Err(error);
-            }
-            Err(_) => {
-                self.close_in_background(conn);
-                return Err(DatabaseError::PoolTimedOut);
-            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(DatabaseError::PoolTimedOut),
         }
 
         if self.is_closed() {
-            self.close_in_background(conn);
             return Err(DatabaseError::PoolClosed);
         }
 
-        Ok(self.checkout(conn, Moment::now(), permit))
+        Ok(conn.checkout(Moment::now(), permit))
     }
 
     /// The options a new physical connection connects with, with the provider's password when
@@ -398,19 +463,130 @@ impl Pool {
 
         Ok(Cow::Owned(options))
     }
+}
 
-    fn checkout(self: &Arc<Self>, conn: DriverConn, created_at: Moment, permit: OwnedSemaphorePermit) -> Lease {
-        self.state().checked_out += 1;
+/// Owns connections closing asynchronously in [`Pool::spawn_close`] so `PoolState::in_flight_closes`
+/// is always decremented after the connections drop, even if the Tokio runtime shuts down before or
+/// during polling.
+struct SpawnedClose {
+    conns: Vec<DriverConn>,
+    pool: Arc<Pool>,
+    count: usize,
+}
+
+impl SpawnedClose {
+    async fn run(mut self) {
+        let conns = std::mem::take(&mut self.conns);
+        join_all(conns.into_iter().map(DriverConn::close)).await;
+        let count = std::mem::replace(&mut self.count, 0);
+        self.pool.finish_closes(count);
+    }
+}
+
+impl Drop for SpawnedClose {
+    fn drop(&mut self) {
+        drop(std::mem::take(&mut self.conns));
+        if self.count > 0 {
+            self.pool.finish_closes(self.count);
+        }
+    }
+}
+
+/// Holds a `PoolState::checked_out` slot while [`Pool::acquire`] resolves credentials and opens a
+/// new [`DriverConn`], keeping [`Pool::close`] and any borrowed [`Slot`] waiting until the
+/// in-flight connect hands off to [`PendingConn`] or unwinds.
+struct ConnectReservation<'a> {
+    pool: &'a Arc<Pool>,
+    active: bool,
+}
+
+impl<'a> ConnectReservation<'a> {
+    const fn new(pool: &'a Arc<Pool>) -> Self {
+        Self { pool, active: true }
+    }
+
+    fn into_pending(mut self, conn: DriverConn) -> PendingConn<'a> {
+        self.active = false;
+        PendingConn::new(self.pool, conn)
+    }
+}
+
+impl Drop for ConnectReservation<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let (notify, released_slot) = {
+            let mut state = self.pool.state();
+            state.checked_out = state.checked_out.saturating_sub(1);
+            let notify = state.is_drained();
+            let slot = state.take_drained_slot();
+            (notify, slot)
+        };
+        drop(released_slot);
+        if notify {
+            self.pool.drained.notify_waiters();
+        }
+    }
+}
+
+/// Guards a [`DriverConn`] counted in `PoolState::checked_out` while [`Pool::acquire`] sets up,
+/// resets, or pings it. Dropping without calling [`PendingConn::checkout`] transitions the
+/// connection to `in_flight_closes` and closes it through [`Pool::spawn_close`].
+struct PendingConn<'a> {
+    pool: &'a Arc<Pool>,
+    conn: Option<DriverConn>,
+}
+
+impl<'a> PendingConn<'a> {
+    const fn new(pool: &'a Arc<Pool>, conn: DriverConn) -> Self {
+        Self { pool, conn: Some(conn) }
+    }
+
+    fn checkout(mut self, created_at: Moment, permit: OwnedSemaphorePermit) -> Lease {
+        let conn = self.conn.take().expect("pending connection exists until checked out");
         Lease {
             conn: Some(Box::new(conn)),
-            pool: Arc::clone(self),
+            pool: Arc::clone(self.pool),
             _permit: permit,
             created_at,
             clean: AtomicBool::new(false),
             close_on_drop: false,
-            base_tx_depth: usize::from(self.test_pinned),
+            base_tx_depth: usize::from(self.pool.test_pinned),
             pending_rollback_to: None,
         }
+    }
+}
+
+impl Deref for PendingConn<'_> {
+    type Target = DriverConn;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+            .as_ref()
+            .expect("pending connection exists until checked out or dropped")
+    }
+}
+
+impl DerefMut for PendingConn<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn
+            .as_mut()
+            .expect("pending connection exists until checked out or dropped")
+    }
+}
+
+impl Drop for PendingConn<'_> {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        {
+            let mut state = self.pool.state();
+            state.checked_out = state.checked_out.saturating_sub(1);
+            state.in_flight_closes += 1;
+        }
+        self.pool.spawn_close(vec![conn]);
     }
 }
 
@@ -538,7 +714,6 @@ impl Drop for Lease {
         };
 
         let mut discard = None;
-        let notify;
         {
             let mut state = self.pool.state();
             state.checked_out = state.checked_out.saturating_sub(1);
@@ -560,15 +735,10 @@ impl Drop for Lease {
                 state.in_flight_closes += 1;
                 discard = Some(conn);
             }
-
-            notify = state.closed && state.checked_out == 0 && state.in_flight_closes == 0;
         }
 
         if let Some(conn) = discard {
             self.pool.spawn_close(vec![conn]);
-        }
-        if notify {
-            self.pool.drained.notify_waiters();
         }
     }
 }
@@ -633,19 +803,16 @@ pub(super) enum Mode {
     /// As the connection's configuration says.
     Configured,
     /// For a test that refreshes the database: one physical connection per pool, never replaced,
-    /// to `database` instead of the configured one when it's set. When `pinned`, the connection
-    /// begins a transaction as it connects and never commits it.
-    Test {
-        database: Option<Arc<Source>>,
-        pinned: bool,
-    },
+    /// to `slot`'s database instead of the configured one when it's set. When `pinned`, the
+    /// connection begins a transaction as it connects and never commits it.
+    Test { slot: Option<Arc<Slot>>, pinned: bool },
 }
 
 impl Mode {
     /// The database that replaces the connection's configured one.
     pub(super) fn database(&self) -> Option<&Source> {
         match self {
-            Self::Test { database, .. } => database.as_deref(),
+            Self::Test { slot, .. } => slot.as_deref().map(Slot::source),
             Self::Configured => None,
         }
     }
@@ -875,8 +1042,9 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                     config.idle_timeout.map(Duration::from),
                     config.max_lifetime.map(Duration::from),
                     false,
+                    None,
                 ),
-                Mode::Test { pinned, .. } => Pool::new(
+                Mode::Test { slot, pinned } => Pool::new(
                     options,
                     config.password_provider.clone(),
                     Arc::clone(&statements),
@@ -885,6 +1053,7 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                     None,
                     None,
                     *pinned,
+                    slot.clone(),
                 ),
             };
             Ok(pool)
@@ -945,6 +1114,151 @@ mod tests {
             system: now.system - Duration::from_hours(1),
         };
         assert_eq!(now.elapsed(after_step_back), Duration::from_mins(2));
+    }
+
+    #[cfg(feature = "database-sqlite")]
+    #[tokio::test]
+    async fn cancelling_an_in_flight_sqlite_test_connect_waits_for_the_worker_before_draining() {
+        use std::sync::{Barrier, mpsc};
+
+        use crate::config::database::SqliteOptions;
+
+        let dir = tempfile::tempdir().expect("tempdir should exist");
+        let db_path = dir.path().join("connect_cancel.sqlite");
+
+        let locked = Arc::new(Barrier::new(2));
+        let locked_holder = Arc::clone(&locked);
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder_released = Arc::new(AtomicBool::new(false));
+        let holder_released_flag = Arc::clone(&holder_released);
+        let holder_path = db_path.clone();
+
+        let holder = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&holder_path).expect("holder connection opens");
+            conn.execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
+                .expect("exclusive lock acquired");
+            locked_holder.wait();
+            release_rx.recv().expect("main thread signals before dropping acquire");
+            std::thread::sleep(Duration::from_millis(10));
+            holder_released_flag.store(true, Ordering::Release);
+            conn.execute_batch("ROLLBACK;").expect("exclusive lock released");
+        });
+
+        locked.wait();
+
+        let options = DriverOptions::Sqlite(SqliteOptions::new().filename(&db_path).create_if_missing(true));
+        let pool = Pool::new(
+            options,
+            None,
+            Arc::new(Vec::new()),
+            1,
+            Duration::from_secs(5),
+            None,
+            None,
+            true,
+            None,
+        );
+
+        let mut acquire = Box::pin(pool.acquire(tokio::time::Instant::now() + pool.acquire_timeout));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut acquire)
+                .await
+                .is_err(),
+            "connect should still be waiting on the exclusive lock"
+        );
+
+        pool.retire();
+        assert!(
+            !pool.is_drained(),
+            "in-flight connect reservation must keep the retired pool undrained"
+        );
+
+        release_tx
+            .send(())
+            .expect("holder thread is waiting for release signal");
+        drop(acquire);
+        assert!(
+            holder_released.load(Ordering::Acquire),
+            "dropping the cancelled connect future must join the SQLite worker synchronously"
+        );
+        assert!(pool.is_drained());
+
+        holder.join().expect("holder thread shouldn't panic");
+    }
+
+    #[cfg(feature = "database-sqlite")]
+    #[test]
+    fn dropping_runtime_with_unpolled_spawned_close_drains_pool_and_releases_slot() {
+        use std::fs::{OpenOptions, TryLockError};
+
+        use crate::config::database::SqliteOptions;
+
+        let dir = tempfile::tempdir().expect("tempdir should exist");
+        let db_path = dir.path().join("unpolled_close.sqlite");
+        let lock_path = dir.path().join("slot.lock");
+
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .expect("lock file opens");
+        lock_file.try_lock().expect("initial slot lock succeeds");
+        let probe_file = OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .expect("probe lock file opens");
+
+        let sqlite_opts = SqliteOptions::new().filename(&db_path).create_if_missing(true);
+        let slot = Arc::new(Slot::for_test(Source::Sqlite(sqlite_opts.clone()), lock_file));
+        let weak_slot = Arc::downgrade(&slot);
+
+        // Build with `test_pinned = false, slot = None` so `sync_sqlite_close` is `false` and
+        // `Pool::retire` takes the async `SpawnedClose` path, then attach `slot` to `PoolState`.
+        let pool = Pool::new(
+            DriverOptions::Sqlite(sqlite_opts),
+            None,
+            Arc::new(Vec::new()),
+            1,
+            Duration::from_secs(5),
+            None,
+            None,
+            false,
+            None,
+        );
+        pool.state().slot = Some(slot);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current_thread runtime builds");
+
+        runtime.block_on(async {
+            let mut lease = pool
+                .acquire(tokio::time::Instant::now() + pool.acquire_timeout)
+                .await
+                .expect("sqlite connection acquires");
+            lease.mark_clean();
+            drop(lease);
+
+            // Retiring spawns `SpawnedClose::run()` onto `runtime`; returning immediately without
+            // yielding leaves the spawned task unpolled until `runtime` drops.
+            pool.retire();
+        });
+
+        assert_eq!(pool.state().in_flight_closes, 1);
+        assert!(!pool.is_drained());
+        assert!(weak_slot.upgrade().is_some());
+        assert!(matches!(probe_file.try_lock(), Err(TryLockError::WouldBlock)));
+
+        drop(runtime);
+
+        assert_eq!(pool.state().in_flight_closes, 0);
+        assert!(pool.is_drained());
+        assert!(weak_slot.upgrade().is_none());
+        probe_file
+            .try_lock()
+            .expect("dropping the runtime must drop SpawnedClose and unlock the slot");
     }
 
     #[cfg(feature = "database-postgres")]
@@ -1055,6 +1369,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             );
             Arc::get_mut(&mut pool).unwrap().ping_idle_after = ping_idle_after;
             Arc::get_mut(&mut pool).unwrap().ping_timeout = ping_timeout;
@@ -1076,6 +1391,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )
         }
 
@@ -1222,6 +1538,92 @@ mod tests {
                 pool.close().await;
                 server.abort();
             }
+        }
+
+        #[test]
+        fn retiring_a_postgres_test_pool_releases_its_slot_when_the_current_thread_runtime_drops() {
+            use std::fs::{OpenOptions, TryLockError};
+
+            let dir = tempfile::tempdir().expect("tempdir should exist");
+            let lock_path = dir.path().join("pg_slot.lock");
+            let lock_file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .expect("lock file opens");
+            lock_file.try_lock().expect("initial slot lock succeeds");
+            let probe_file = OpenOptions::new()
+                .write(true)
+                .open(&lock_path)
+                .expect("probe lock file opens");
+
+            let (port_tx, port_rx) = std::sync::mpsc::channel();
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let server_thread = std::thread::spawn(move || {
+                let server_rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("server runtime builds");
+                server_rt.block_on(async move {
+                    let (port, _, server) = spawn_pg_server(Behavior::StallAfterQuery(usize::MAX)).await;
+                    port_tx.send(port).expect("main thread awaits port");
+                    let _ = stop_rx.await;
+                    server.abort();
+                });
+            });
+            let port = port_rx.recv().expect("mock pg server reports port");
+
+            let mut pg = PostgresOptions::new();
+            pg.host = "127.0.0.1".into();
+            pg.port = port;
+            pg.ssl_mode = SslMode::Disable;
+
+            let slot = Arc::new(Slot::for_test(Source::Postgres(pg.clone()), lock_file));
+            let weak_slot = Arc::downgrade(&slot);
+
+            let pool = Pool::new(
+                DriverOptions::Postgres(pg),
+                None,
+                Arc::new(Vec::new()),
+                1,
+                Duration::from_secs(5),
+                None,
+                None,
+                true,
+                Some(slot),
+            );
+
+            let test_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime builds");
+
+            test_rt.block_on(async {
+                let lease = pool
+                    .acquire(tokio::time::Instant::now() + pool.acquire_timeout)
+                    .await
+                    .expect("postgres test connection acquires");
+                drop(lease);
+                pool.retire();
+            });
+
+            assert_eq!(pool.state().in_flight_closes, 1);
+            assert!(!pool.is_drained());
+            assert!(weak_slot.upgrade().is_some());
+            assert!(matches!(probe_file.try_lock(), Err(TryLockError::WouldBlock)));
+
+            drop(test_rt);
+
+            assert_eq!(pool.state().in_flight_closes, 0);
+            assert!(pool.is_drained());
+            assert!(weak_slot.upgrade().is_none());
+            probe_file
+                .try_lock()
+                .expect("dropping the test runtime must finish closes and unlock the slot");
+
+            let _ = stop_tx.send(());
+            server_thread.join().expect("server thread finishes cleanly");
         }
     }
 }

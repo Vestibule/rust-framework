@@ -9,6 +9,7 @@ pub(crate) mod embed;
 mod factory;
 mod faker;
 mod join_row;
+mod key;
 #[doc(hidden)]
 pub mod lifecycle;
 mod loaded;
@@ -30,7 +31,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 pub(crate) use crate::db::{Creates, Entries, InlineColumn, Loader, Timestamps};
-use crate::db::{Decode, FromRow, IntoExpr, Value};
+use crate::db::{FromRow, IntoExpr, Value};
 use crate::time::Timestamp;
 
 pub use self::aggregate::{Numeric, Ordered, RelationCount};
@@ -53,6 +54,7 @@ pub use self::faker::{FakeInteger, Faker, Unique};
 pub use self::join_row::{IntoJoinValue, JoinRow, JoinValues, Joined, JoinedQuery};
 #[doc(hidden)]
 pub use self::join_row::{JoinColumn, JoinItem};
+pub use self::key::Key;
 pub use self::lifecycle::{Change, Changes, Created, Deleted, Draft, Hooks, Updated, without_events};
 pub use self::loaded::{
     BelongsTo, BelongsToMany, HasMany, HasManyThrough, HasOne, HasOneThrough, MorphMany, MorphOne, MorphToMany,
@@ -164,10 +166,11 @@ pub struct Meta<M: Model> {
     pub morph: &'static str,
     /// The connection the model's queries run on, or `None` for the default connection.
     pub connection: Option<&'static str>,
-    /// The model's key column.
-    pub key: Column<M, M::Key>,
-    /// The column that route model binding finds the model by.
-    pub route_key: &'static str,
+    /// The model's primary key, which may be one column or a composite key.
+    pub key: Key<M>,
+    /// The column that route model binding finds the model by, or `None` for a composite-key model
+    /// without an explicit `route_key`.
+    pub route_key: Option<&'static str>,
     /// Every column of the model, in field order.
     pub columns: &'static [Field<M>],
     /// The column that holds when the row was created, if the model has one.
@@ -189,8 +192,9 @@ pub struct Field<M> {
     pub value: for<'a> fn(&'a M) -> Value<'a>,
     /// Whether a create must set the column.
     ///
-    /// A create must set every column except `Option` columns, `#[default]` columns, the key, and
-    /// the timestamps.
+    /// A create must set every column except `Option` columns, `#[default]` columns, a
+    /// single-column key, and the timestamps. Every column of a composite key is required
+    /// (except timestamps, which are set automatically).
     pub required: bool,
     /// The `#[belongs_to]` relations that set the column. The error for a missing column names
     /// them.
@@ -264,13 +268,27 @@ pub fn __stamp<T: From<Timestamp>>(now: Timestamp) -> T {
 /// A `Newtype` over one of these types can also be a key, and gets
 /// its value the same way as the type it wraps. The newtype must also implement `Eq`, `Hash`,
 /// `Display`, and `Deserialize`.
+///
+/// When multiple fields are marked `#[key]`, `#[model]` generates a `{Model}Key` struct and
+/// implements `ModelKey` for it.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be a model key",
     label = "expected an integer, `Uuid`, `Ulid`, or `String` key",
     note = "a `Newtype` over one of these is a key when it also implements `Eq`, `Hash`, `Display`, and `Deserialize`; implement `laravel::model::ModelKey` for another key type"
 )]
 pub trait ModelKey:
-    Clone + Eq + Hash + fmt::Debug + fmt::Display + Decode + IntoExpr + Serialize + DeserializeOwned + Send + Sync + 'static
+    ComparableTo<Self>
+    + Clone
+    + Eq
+    + Hash
+    + fmt::Debug
+    + fmt::Display
+    + IntoExpr
+    + Serialize
+    + DeserializeOwned
+    + Send
+    + Sync
+    + 'static
 {
     /// Whether every database's `max` and `min` accept the key.
     ///

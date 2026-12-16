@@ -1,6 +1,5 @@
 //! Queries that return models, through the methods of `Builder<M>` that run the query.
 
-use std::borrow::Borrow;
 use std::panic::Location;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,7 +11,7 @@ use super::relation::load_all;
 use super::{Column, ComparableTo, InlineColumn, Loader, Model, ModelNotFound, QueryTable, Timestamps};
 use crate::Result;
 use crate::db::{
-    Builder, ColumnName, Condition, Decode, Expr, ExprKind, IntoColumn, IntoExpr, MultipleRecordsFound, On,
+    Builder, ColumnName, Condition, Decode, Direction, Expr, ExprKind, IntoColumn, IntoExpr, MultipleRecordsFound, On,
     RecordNotFound, Row, Source, col, read,
 };
 use crate::error::ErrorInternals as _;
@@ -284,7 +283,7 @@ impl<M: Model> Builder<M> {
         let location = self.call_site();
         let mut query = self.clone().called_at(location);
         if query.select.order_by.is_empty() {
-            query.select.order_by.push(M::META.key.asc());
+            query.select.order_by.extend(M::META.key.orders(Direction::Asc));
         }
         select_joined_orders::<M>(&mut query);
         let connection = query.connection_name();
@@ -365,8 +364,9 @@ impl<M: Model> Builder<M> {
 
     /// Returns the model whose key is `key`, or `None` when no row has the key.
     ///
-    /// The key may be any value that the key column's [`eq`](Column::eq) accepts, such as a `&str`
-    /// for a `String` key.
+    /// For a single-column key, `key` may be any value that the key column's [`eq`](Column::eq)
+    /// accepts, such as a `&str` for a `String` key. For a composite key, pass the generated
+    /// `{Model}Key` struct or a tuple of its field values (owned or by reference).
     ///
     /// ```no_run
     /// # use laravel::model::model;
@@ -407,7 +407,7 @@ impl<M: Model> Builder<M> {
     /// Returns an error when the connection can't be resolved, the query fails, or a row
     /// can't be read into the model.
     #[track_caller]
-    pub fn find_many<K: IntoIterator<Item: Borrow<M::Key> + IntoExpr>>(
+    pub fn find_many<K: IntoIterator<Item: ComparableTo<M::Key>>>(
         &self,
         keys: K,
     ) -> impl Future<Output = Result<Vec<M>>> + Send + use<M, K> {
@@ -659,10 +659,12 @@ impl<M: Model> Builder<M> {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Builder::chunk_by_id`].
+    /// Returns an error when `M` has a composite primary key (use [`Self::chunk`] with `order_by`
+    /// or [`Self::cursor_paginate`] instead), and returns the same errors as
+    /// [`Builder::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
-        self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.expr()))
+        self.chunk_by_id_with(size, Direction::Asc, "chunk_by_id")
     }
 
     /// Streams pages of `size` models like [`Self::chunk_by_id`], but from the largest key down, so
@@ -670,10 +672,11 @@ impl<M: Model> Builder<M> {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::chunk_by_id`].
+    /// Returns an error when `M` has a composite primary key, and returns the same errors as
+    /// [`Self::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id_desc(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
-        self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.expr().desc()))
+        self.chunk_by_id_with(size, Direction::Desc, "chunk_by_id_desc")
     }
 
     /// Streams models one at a time, fetched in pages of `size` like [`Self::chunk_by_id`].
@@ -683,7 +686,7 @@ impl<M: Model> Builder<M> {
     /// Returns the same errors as [`Self::chunk_by_id`].
     #[track_caller]
     pub fn lazy_by_id(&self, size: u64) -> BoxStream<'static, Result<M>> {
-        one_at_a_time(self.chunk_by_id(size))
+        one_at_a_time(self.chunk_by_id_with(size, Direction::Asc, "lazy_by_id"))
     }
 
     /// Streams models one at a time from the largest key down, fetched in pages of `size` like
@@ -708,7 +711,29 @@ impl<M: Model> Builder<M> {
     /// Returns the same errors as [`Self::chunk_by_id`].
     #[track_caller]
     pub fn lazy_by_id_desc(&self, size: u64) -> BoxStream<'static, Result<M>> {
-        one_at_a_time(self.chunk_by_id_desc(size))
+        one_at_a_time(self.chunk_by_id_with(size, Direction::Desc, "lazy_by_id_desc"))
+    }
+
+    #[track_caller]
+    fn chunk_by_id_with(
+        &self,
+        size: u64,
+        direction: Direction,
+        method: &'static str,
+    ) -> BoxStream<'static, Result<Vec<M>>> {
+        if M::META.key.is_composite() {
+            let error = crate::error::fail(format!(
+                "`{method}` doesn't support composite keys on `{}`; use `chunk` with `order_by` or `cursor_paginate`",
+                M::META.name
+            ))
+            .at(Location::caller());
+            return Box::pin(futures_util::stream::once(async { Err(error) }));
+        }
+        let order = match direction {
+            Direction::Asc => M::META.key.expr().asc(),
+            Direction::Desc => M::META.key.expr().desc(),
+        };
+        self.loading(self.model_rows().chunk_by_id::<M>(size, order))
     }
 
     /// Loads the query's relations into each page of `pages`.

@@ -36,7 +36,7 @@ use crate::error::ErrorInternals as _;
 /// a model whose key has the enum's key type.
 pub trait Morph: Clone + fmt::Debug + Serialize + Send + Sync + Sized + 'static {
     /// The key type that every variant's model shares.
-    type Key: ModelKey;
+    type Key: ModelKey + Decode;
 
     #[doc(hidden)]
     const __VARIANTS: &'static [&'static dyn __MorphVariant<Self>];
@@ -729,7 +729,7 @@ pub trait MorphRelation<M: Model>: Copy + Send + Sync + 'static {
         <Self::Field as MorphField>::Enum: Variant<N>,
     {
         let field = Self::Field::TYPE.expr().eq(N::META.morph);
-        field & Self::Field::ID.expr().eq(N::META.key.get(model).clone())
+        field & Self::Field::ID.expr().eq(N::META.key.get(model))
     }
 
     /// Returns the condition that the relation refers to an existing row of any of the enum's
@@ -1182,7 +1182,7 @@ pub(super) fn columns<K: MorphField>(value: &K::Enum) -> (K::Type, K::Id) {
 /// Returns the key of `model`, for a `#[morph]` enum's `key`.
 #[doc(hidden)]
 pub fn __key<M: Model>(model: &M) -> &M::Key {
-    M::META.key.get(model)
+    M::META.key.column().get(model)
 }
 
 /// Fails to compile when two of a `#[morph]` enum's models share a morph name, because the type

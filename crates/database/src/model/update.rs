@@ -444,11 +444,24 @@ fn single_table<M: Model>(query: Builder<M>) -> Builder<M> {
     if filters_its_table {
         return query;
     }
-    let key = format!("{}.{}", M::META.table, M::META.key.name());
     let mut keys = query.retyped::<()>();
-    keys.select.columns = vec![col(key.as_str()).alias("laravel_key")];
-    let keys = keys.wrapped("laravel_keys").select(["laravel_key"]);
-    query.reading(M::META.table).filter(col(key).is_in(keys))
+    let keys = match M::META.key.columns() {
+        [column] => {
+            let key = Expr::qualified(M::META.table, column);
+            keys.select.columns = vec![key.alias("laravel_key")];
+            keys.wrapped("laravel_keys").select(["laravel_key"])
+        }
+        columns => {
+            let aliases: Vec<String> = (0..columns.len()).map(|index| format!("laravel_key_{index}")).collect();
+            keys.select.columns = columns
+                .iter()
+                .zip(&aliases)
+                .map(|(column, alias)| Expr::qualified(M::META.table, column).alias(alias.clone()))
+                .collect();
+            keys.wrapped("laravel_keys").select(aliases)
+        }
+    };
+    query.reading(M::META.table).filter(M::META.key.expr().is_in(keys))
 }
 
 /// Writes the model's columns whose values differ from `before`, then dispatches `Updated`.

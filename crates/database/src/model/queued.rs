@@ -32,7 +32,7 @@ impl<K: Clone> QueuedKey<K> {
         });
 
         Self {
-            key: M::META.key.get(model).clone(),
+            key: M::META.key.get(model),
             connection,
         }
     }
@@ -207,6 +207,46 @@ mod tests {
     struct ObjectKey {
         key: i64,
         connection: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    struct CompositeKey {
+        user_id: i64,
+        name: String,
+    }
+
+    #[test]
+    fn composite_key_round_trips_with_and_without_connection() {
+        let default = QueuedKey {
+            key: CompositeKey {
+                user_id: 9,
+                name: "theme".to_owned(),
+            },
+            connection: None,
+        };
+        let default_json = serde_json::to_value(&default).unwrap();
+        assert_eq!(default_json, json!({ "user_id": 9, "name": "theme" }));
+        assert_eq!(
+            serde_json::from_value::<QueuedKey<CompositeKey>>(default_json).unwrap(),
+            default
+        );
+
+        let named = QueuedKey {
+            key: CompositeKey {
+                user_id: 9,
+                name: "theme".to_owned(),
+            },
+            connection: Some("analytics".to_owned()),
+        };
+        let named_json = serde_json::to_value(&named).unwrap();
+        assert_eq!(
+            named_json,
+            json!({ "key": { "user_id": 9, "name": "theme" }, "connection": "analytics" })
+        );
+        assert_eq!(
+            serde_json::from_value::<QueuedKey<CompositeKey>>(named_json).unwrap(),
+            named
+        );
     }
 
     #[test]

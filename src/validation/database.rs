@@ -119,12 +119,7 @@ fn route_model_key<'r, P: Model + RouteModel>(
                 Ok(Some(Ignored::Composite(pairs)))
             }
             Some(column) => {
-                let Some(field) = P::META
-                    .columns
-                    .iter()
-                    .find(|field| field.name == column)
-                    .or_else(|| P::META.columns.iter().find(|field| field.field == column))
-                else {
+                let Some(field) = P::META.columns.iter().find(|field| field.name == column) else {
                     return Err(crate::error::fail(format!(
                         "`{}` has no `{column}` column for `unique`'s `ignore_column`",
                         P::META.name,
@@ -135,7 +130,7 @@ fn route_model_key<'r, P: Model + RouteModel>(
                     return Ok(None);
                 }
                 Ok(Some(Ignored::Value {
-                    column: field.name.to_owned(),
+                    column: column.to_owned(),
                     value,
                 }))
             }
@@ -215,7 +210,13 @@ impl Unique {
     }
 
     /// Skips the row of the `P` that this route parameter names, such as `team` in
-    /// `/teams/{team}`, by `P`'s key column.
+    /// `/teams/{team}`, by `P`'s primary key.
+    ///
+    /// For a model with a single-column primary key, the rule skips the row whose key column (or
+    /// the column named by [`ignore_column`](Self::ignore_column)) equals `P`'s key. For a model
+    /// with a composite primary key, the rule skips the row matching all of `P`'s key columns,
+    /// unless [`ignore_column`](Self::ignore_column) names a specific SQL column on `P` to match
+    /// instead.
     ///
     /// The rule finds the model the same way route model binding does, once per request. So it
     /// works when the route finds the model by another column, such as a slug.
@@ -245,8 +246,12 @@ impl Unique {
         self.ignore_route::<P>(parameter.unwrap_or(P::PARAMETER))
     }
 
-    /// Finds the skipped row by this column, such as `uuid` or `slug`, instead of `id` or the user
-    /// model's key column. The rule compares the column with the ID as given.
+    /// Finds the skipped row by this SQL column, such as `uuid` or `slug`, instead of `id` or the
+    /// user or route model's key column. The rule compares the column with the ID as given.
+    ///
+    /// When combined with [`ignore_route`](Self::ignore_route) on a composite-key model, `column`
+    /// must name a SQL column on the route model; the rule reads that column's value from the
+    /// bound model and skips the row matching it (or skips no row if that column's value is null).
     #[must_use]
     pub fn ignore_column(mut self, column: impl Into<String>) -> Self {
         self.ignore_column = Some(column.into());

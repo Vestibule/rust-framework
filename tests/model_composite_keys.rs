@@ -8,11 +8,12 @@ use laravel::config::database::ConnectionConfig;
 use laravel::db;
 use laravel::http::Request;
 use laravel::model::{
-    BelongsTo, Changes, Draft, Faker, Fill, HasMany, Hooks, IntoCreate, ModelNotFound, create, factory, model, row,
-    update,
+    BelongsTo, Changes, Draft, Faker, Fill, HasMany, HasManyThrough, Hooks, IntoCreate, ModelNotFound, MorphTo,
+    MorphType, create, factory, model, morph, row, update,
 };
 use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
 use laravel::validation::{DatabaseRules, Rule, Rules, Valid, Validate, ValidatesRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,6 +55,17 @@ pub struct AuditEntry {
     pub message: String,
 }
 
+#[model(table = "item_owners")]
+#[derive(PartialEq)]
+pub struct ItemOwner {
+    pub id: i64,
+    pub name: String,
+    #[has_many(foreign_key = "tenant_id")]
+    pub items: HasMany<TenantItem>,
+    #[has_many_through(ItemOwner::items, TenantItem::notes)]
+    pub item_notes: HasManyThrough<ItemNote>,
+}
+
 #[model(table = "tenant_items", route_key = "slug")]
 #[derive(PartialEq)]
 pub struct TenantItem {
@@ -66,6 +78,53 @@ pub struct TenantItem {
     pub slug: String,
     pub title: String,
     pub external_ref: Option<String>,
+    #[belongs_to(foreign_key = "tenant_id")]
+    pub owner: BelongsTo<ItemOwner>,
+    #[has_many(foreign_key = "item_slug", local_key = "slug")]
+    pub notes: HasMany<ItemNote>,
+}
+
+#[model(table = "item_notes")]
+#[derive(PartialEq)]
+pub struct ItemNote {
+    pub id: i64,
+    pub item_slug: String,
+    pub body: String,
+    #[belongs_to(foreign_key = "item_slug", owner_key = "slug")]
+    pub item: BelongsTo<TenantItem>,
+}
+
+#[morph]
+#[derive(PartialEq)]
+pub enum ReactionTarget {
+    SettingUser(SettingUser),
+    ItemOwner(ItemOwner),
+}
+
+#[model(table = "composite_reactions")]
+#[derive(PartialEq)]
+pub struct CompositeReaction {
+    #[key]
+    pub target_type: MorphType<ReactionTarget>,
+    #[key]
+    pub target_id: i64,
+    #[key]
+    pub emoji: String,
+    pub weight: i64,
+    #[morph_to]
+    pub target: MorphTo<ReactionTarget>,
+}
+
+#[model(table = "stamped_flags")]
+#[derive(PartialEq)]
+pub struct StampedFlag {
+    #[key]
+    pub tenant_id: i64,
+    #[key]
+    pub flag: String,
+    pub enabled: bool,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[model(table = "unroutable_parents")]
@@ -245,6 +304,48 @@ impl ValidatesRequest for RenameTenantItemByNullableColumn {
     }
 }
 
+#[derive(Deserialize, Validate)]
+struct RenameTenantItemBySqlColumn {
+    #[validate(required)]
+    slug: String,
+}
+
+impl ValidatesRequest for RenameTenantItemBySqlColumn {
+    async fn authorize(_: &Request) -> laravel::Result<bool> {
+        Ok(true)
+    }
+
+    async fn rules(&self, _: &Request, rules: Rules) -> laravel::Result<Rules> {
+        Ok(rules.field(
+            "slug",
+            [Rule::unique(TenantItem::slug)
+                .ignore_route::<TenantItem>("tenant_item")
+                .ignore_column("item_code")],
+        ))
+    }
+}
+
+#[derive(Deserialize, Validate)]
+struct RenameTenantItemByRustFieldName {
+    #[validate(required)]
+    slug: String,
+}
+
+impl ValidatesRequest for RenameTenantItemByRustFieldName {
+    async fn authorize(_: &Request) -> laravel::Result<bool> {
+        Ok(true)
+    }
+
+    async fn rules(&self, _: &Request, rules: Rules) -> laravel::Result<Rules> {
+        Ok(rules.field(
+            "slug",
+            [Rule::unique(TenantItem::slug)
+                .ignore_route::<TenantItem>("tenant_item")
+                .ignore_column("code")],
+        ))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, laravel::Newtype)]
 pub struct AccountId(i64);
 
@@ -332,6 +433,28 @@ fn app() -> Application {
                     "/items/{tenant_item}/by-ref",
                     |Valid(form): Valid<RenameTenantItemByNullableColumn>| async move { form.slug },
                 );
+                route.put(
+                    "/items/{tenant_item}/by-item-code",
+                    |Valid(form): Valid<RenameTenantItemBySqlColumn>| async move { form.slug },
+                );
+                route.put(
+                    "/items/{tenant_item}/by-rust-field",
+                    |Valid(form): Valid<RenameTenantItemByRustFieldName>| async move { form.slug },
+                );
+                route.scope_bindings().group(|route| {
+                    route.get(
+                        "/items/{tenant_item}/notes/{item_note}",
+                        |item: TenantItem, note: ItemNote| async move { format!("{}: {}", item.title, note.body) },
+                    );
+                    route.get(
+                        "/owners/{item_owner}/items/{tenant_item}",
+                        |owner: ItemOwner, item: TenantItem| async move { format!("{}: {}", owner.name, item.title) },
+                    );
+                    route.get(
+                        "/owners/{item_owner}/notes/{item_note}",
+                        |owner: ItemOwner, note: ItemNote| async move { format!("{}: {}", owner.name, note.body) },
+                    );
+                });
                 route.get(
                     "/linked/{linked_child}",
                     |child: LinkedChild| async move { child.label },
@@ -372,6 +495,13 @@ async fn create_tables() -> laravel::Result<()> {
         .await?;
     db::default_connection()?
         .schema()
+        .create("item_owners", |table| {
+            table.id();
+            table.string("name");
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
         .create("tenant_items", |table| {
             table.big_integer("org_id");
             table.string("item_code");
@@ -379,6 +509,34 @@ async fn create_tables() -> laravel::Result<()> {
             table.string("title");
             table.string("external_ref").nullable();
             table.primary(["org_id", "item_code"]);
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
+        .create("item_notes", |table| {
+            table.id();
+            table.string("item_slug");
+            table.string("body");
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
+        .create("composite_reactions", |table| {
+            table.string("target_type");
+            table.big_integer("target_id");
+            table.string("emoji");
+            table.big_integer("weight");
+            table.primary(["target_type", "target_id", "emoji"]);
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
+        .create("stamped_flags", |table| {
+            table.big_integer("tenant_id");
+            table.string("flag");
+            table.boolean("enabled");
+            table.timestamps();
+            table.primary(["tenant_id", "flag"]);
         })
         .await?;
     db::default_connection()?
@@ -798,13 +956,14 @@ async fn composite_key_sql_find_or_create_relations_and_chunk_by_id_error() -> l
         assert_eq!(updated.value, "system");
         assert_eq!(UserSetting::find_or_fail((user.id, "language")).await?.value, "en");
 
-        // chunk_by_id returns an actionable error instead of panicking
+        // chunk_by_id / lazy_by_id (and _desc variants) return actionable errors naming the method
         let err = UserSetting::query()
             .chunk_by_id(10)
             .try_collect::<Vec<_>>()
             .await
             .unwrap_err()
             .to_string();
+        assert!(err.contains("`chunk_by_id`"), "{err}");
         assert!(err.contains("composite keys"), "{err}");
 
         let err_desc = UserSetting::query()
@@ -813,7 +972,26 @@ async fn composite_key_sql_find_or_create_relations_and_chunk_by_id_error() -> l
             .await
             .unwrap_err()
             .to_string();
+        assert!(err_desc.contains("`chunk_by_id_desc`"), "{err_desc}");
         assert!(err_desc.contains("composite keys"), "{err_desc}");
+
+        let err_lazy = UserSetting::query()
+            .lazy_by_id(10)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_lazy.contains("`lazy_by_id`"), "{err_lazy}");
+        assert!(err_lazy.contains("composite keys"), "{err_lazy}");
+
+        let err_lazy_desc = UserSetting::query()
+            .lazy_by_id_desc(10)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_lazy_desc.contains("`lazy_by_id_desc`"), "{err_lazy_desc}");
+        assert!(err_lazy_desc.contains("composite keys"), "{err_lazy_desc}");
 
         // first_or_create / update_or_create pull composite key columns from condition
         let created_from_cond = UserSetting::first_or_create(
@@ -994,6 +1172,22 @@ async fn unique_ignore_route_works_on_composite_key_models_with_route_key() -> l
 
         // Unknown ignore_column fails cleanly with 500 instead of panicking
         app.put("/items/alpha/bad-column")
+            .json(json!({ "slug": "alpha" }))
+            .await
+            .assert_status(500);
+
+        // ignore_column matches the exact SQL column name ("item_code"), not the Rust field name ("code")
+        app.put("/items/alpha/by-item-code")
+            .json(json!({ "slug": "alpha" }))
+            .await
+            .assert_ok()
+            .assert_see("alpha");
+        app.put("/items/alpha/by-item-code")
+            .json(json!({ "slug": "beta" }))
+            .await
+            .assert_status(422)
+            .assert_invalid_messages(&[("slug", "The slug has already been taken.")]);
+        app.put("/items/alpha/by-rust-field")
             .json(json!({ "slug": "alpha" }))
             .await
             .assert_status(500);
@@ -1282,6 +1476,237 @@ async fn hooks_raw_key_identifiers_and_queued_key_round_trip_work_with_composite
                 (9, "language".into(), "en".into()),
             ]
         );
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn nested_scoped_route_bindings_and_has_many_through_work_with_composite_key_models() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+
+        let acme = create!(ItemOwner { name: "Acme" }).await?;
+        let globex = create!(ItemOwner { name: "Globex" }).await?;
+
+        let alpha = create!(TenantItem {
+            tenant_id: acme.id,
+            code: "A-1",
+            slug: "alpha",
+            title: "Alpha",
+        })
+        .await?;
+        let beta = create!(TenantItem {
+            tenant_id: globex.id,
+            code: "B-1",
+            slug: "beta",
+            title: "Beta",
+        })
+        .await?;
+
+        let alpha_note = create!(ItemNote {
+            item_slug: alpha.slug.as_str(),
+            body: "first alpha note",
+        })
+        .await?;
+        let second_alpha_note = create!(ItemNote {
+            item_slug: alpha.slug.as_str(),
+            body: "second alpha note",
+        })
+        .await?;
+        let beta_note = create!(ItemNote {
+            item_slug: beta.slug.as_str(),
+            body: "beta note",
+        })
+        .await?;
+
+        // Routable composite-key model as parent in scoped route binding
+        app.get(format!("/items/alpha/notes/{}", alpha_note.id))
+            .await
+            .assert_ok()
+            .assert_see("Alpha: first alpha note");
+        app.get(format!("/items/alpha/notes/{}", beta_note.id))
+            .await
+            .assert_not_found();
+
+        // Routable composite-key model as child in scoped route binding
+        app.get(format!("/owners/{}/items/alpha", acme.id))
+            .await
+            .assert_ok()
+            .assert_see("Acme: Alpha");
+        app.get(format!("/owners/{}/items/beta", acme.id))
+            .await
+            .assert_not_found();
+
+        // Scoped route binding through a composite-key intermediate model (has_many_through)
+        app.get(format!("/owners/{}/notes/{}", acme.id, alpha_note.id))
+            .await
+            .assert_ok()
+            .assert_see("Acme: first alpha note");
+        app.get(format!("/owners/{}/notes/{}", acme.id, beta_note.id))
+            .await
+            .assert_not_found();
+
+        // has_many_through eager loading, with_count, and relation query through composite-key intermediate
+        let loaded_acme = ItemOwner::query()
+            .with(ItemOwner::item_notes)
+            .with_count(ItemOwner::item_notes)
+            .find_or_fail(acme.id)
+            .await?;
+        assert_eq!(loaded_acme.item_notes.count(), 2);
+        assert_eq!(loaded_acme.item_notes.len(), 2);
+        assert!(loaded_acme.item_notes.contains(&alpha_note));
+        assert!(loaded_acme.item_notes.contains(&second_alpha_note));
+
+        let queried_notes = globex.item_notes().get().await?;
+        assert_eq!(queried_notes, vec![beta_note]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn morph_to_works_on_a_composite_key_model() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+
+        let user = create!(SettingUser {
+            email: "alice@laravel.com",
+        })
+        .await?;
+        let owner = create!(ItemOwner { name: "Acme" }).await?;
+
+        let mut user_fire = create!(CompositeReaction {
+            target: &user,
+            emoji: "fire",
+            weight: 1,
+        })
+        .await?;
+        let user_star = create!(CompositeReaction {
+            target: &user,
+            emoji: "star",
+            weight: 2,
+        })
+        .await?;
+        let owner_fire = create!(CompositeReaction {
+            target: &owner,
+            emoji: "fire",
+            weight: 5,
+        })
+        .await?;
+
+        assert_eq!(*user_fire.target, ReactionTarget::SettingUser(user.clone()));
+        assert_eq!(
+            CompositeReaction::find_or_fail((MorphType::of::<SettingUser>(), user.id, "fire")).await?,
+            user_fire.without_relations()
+        );
+
+        // Eager loading #[morph_to] on composite-key models resolves each target variant
+        let loaded = CompositeReaction::query()
+            .with(CompositeReaction::target)
+            .order_by(CompositeReaction::weight.asc())
+            .get()
+            .await?;
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(*loaded[0].target, ReactionTarget::SettingUser(user.clone()));
+        assert_eq!(*loaded[1].target, ReactionTarget::SettingUser(user.clone()));
+        assert_eq!(*loaded[2].target, ReactionTarget::ItemOwner(owner.clone()));
+
+        assert_eq!(
+            owner_fire.target().first().await?,
+            Some(ReactionTarget::ItemOwner(owner.clone()))
+        );
+
+        // Updates and deletes target only the matching composite key row
+        update!(user_fire { weight: 10 }).await?;
+        assert_eq!(
+            CompositeReaction::find_or_fail((MorphType::of::<SettingUser>(), user.id, "fire"))
+                .await?
+                .weight,
+            10
+        );
+        assert_eq!(
+            CompositeReaction::find_or_fail((MorphType::of::<SettingUser>(), user.id, "star"))
+                .await?
+                .weight,
+            2
+        );
+        assert_eq!(
+            CompositeReaction::find_or_fail((MorphType::of::<ItemOwner>(), owner.id, "fire"))
+                .await?
+                .weight,
+            5
+        );
+
+        user_fire.delete().await?;
+        assert_eq!(
+            CompositeReaction::find((MorphType::of::<SettingUser>(), user.id, "fire")).await?,
+            None
+        );
+        assert_eq!(
+            CompositeReaction::find((MorphType::of::<SettingUser>(), user.id, "star")).await?,
+            Some(user_star.without_relations())
+        );
+        assert_eq!(
+            CompositeReaction::find((MorphType::of::<ItemOwner>(), owner.id, "fire")).await?,
+            Some(owner_fire.without_relations())
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn timestamps_are_set_and_updated_for_composite_key_models() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+
+        let created_time: Timestamp = "2026-11-03T09:00:00Z".parse().unwrap();
+        let updated_time: Timestamp = "2026-11-03T10:30:00Z".parse().unwrap();
+
+        app.travel_to(created_time);
+        let mut beta = create!(StampedFlag {
+            tenant_id: 1,
+            flag: "beta",
+            enabled: false,
+        })
+        .await?;
+        let dark_mode = create!(StampedFlag {
+            tenant_id: 1,
+            flag: "dark_mode",
+            enabled: true,
+        })
+        .await?;
+
+        assert_eq!(beta.created_at, created_time);
+        assert_eq!(beta.updated_at, created_time);
+        assert_eq!(dark_mode.created_at, created_time);
+        assert_eq!(dark_mode.updated_at, created_time);
+
+        app.travel_to(updated_time);
+        update!(beta { enabled: true }).await?;
+
+        assert_eq!(beta.created_at, created_time);
+        assert_eq!(beta.updated_at, updated_time);
+
+        let reloaded_beta = StampedFlag::find_or_fail((1, "beta")).await?;
+        assert!(reloaded_beta.enabled);
+        assert_eq!(reloaded_beta.created_at, created_time);
+        assert_eq!(reloaded_beta.updated_at, updated_time);
+
+        let reloaded_dark = StampedFlag::find_or_fail((1, "dark_mode")).await?;
+        assert!(reloaded_dark.enabled);
+        assert_eq!(reloaded_dark.created_at, created_time);
+        assert_eq!(reloaded_dark.updated_at, created_time);
 
         Ok(())
     })

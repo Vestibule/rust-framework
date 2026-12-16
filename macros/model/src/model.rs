@@ -1134,7 +1134,8 @@ impl Column {
     }
 
     /// Whether a create must give the column a value: it isn't an `Option`, a `#[default]`
-    /// column, a single-column key, or a timestamp. Every column of a composite key is required.
+    /// column, a single-column key, or a timestamp. Every column of a composite key is required
+    /// (except timestamps, which are set automatically).
     fn required(&self, single_key: Option<&Self>) -> bool {
         !self.optional
             && !self.default
@@ -1620,11 +1621,25 @@ fn composite_key_struct(model: &Ident, vis: &syn::Visibility, key_ident: &Ident,
         .iter()
         .map(|column| format!("The `{}` key field.", column.ident.unraw()))
         .collect();
-    let display_format = keys
+    let display_steps: Vec<TokenStream> = keys
         .iter()
-        .map(|column| format!("{}={{}}", column.ident.unraw()))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .enumerate()
+        .map(|(index, column)| {
+            let ident = &column.ident;
+            let prefix = if index == 0 {
+                format!("{}=", ident.unraw())
+            } else {
+                format!(", {}=", ident.unraw())
+            };
+            let fmt_value = quote_spanned!(column.ty.span()=>
+                ::core::fmt::Display::fmt(&self.#ident, __laravel_formatter)?;
+            );
+            quote! {
+                ::core::fmt::Formatter::write_str(__laravel_formatter, #prefix)?;
+                #fmt_value
+            }
+        })
+        .collect();
     let params: Vec<Ident> = (0..keys.len())
         .map(|index| format_ident!("__LaravelKey{index}"))
         .collect();
@@ -1654,7 +1669,8 @@ fn composite_key_struct(model: &Ident, vis: &syn::Visibility, key_ident: &Ident,
 
         impl ::core::fmt::Display for #key_ident {
             fn fmt(&self, __laravel_formatter: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-                ::core::write!(__laravel_formatter, #display_format, #(&self.#field_idents),*)
+                #(#display_steps)*
+                ::core::result::Result::Ok(())
             }
         }
 
@@ -1917,6 +1933,16 @@ mod tests {
                 "",
                 "struct User { #[key] a: i64, #[key] b: i64, #[belongs_to_many] roles: BelongsToMany<Role> }",
                 "`#[belongs_to_many]` requires a model with a single-column key",
+            ),
+            (
+                "",
+                "struct User { #[key] a: i64, #[key] b: i64, #[morph_to_many(Tagging::taggable)] tags: MorphToMany<Tag> }",
+                "`#[morph_to_many]` requires a model with a single-column key",
+            ),
+            (
+                "",
+                "struct Tag { #[key] a: i64, #[key] b: i64, #[morphed_by_many(Tagging::taggable)] posts: MorphedByMany<Post> }",
+                "`#[morphed_by_many]` requires a model with a single-column key",
             ),
             ("", "struct User { id: i64, find: String }", "#[column(\"find\")]"),
             (

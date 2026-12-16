@@ -364,8 +364,9 @@ impl<M: Model> Builder<M> {
 
     /// Returns the model whose key is `key`, or `None` when no row has the key.
     ///
-    /// The key may be any value that the key column's [`eq`](Column::eq) accepts, such as a `&str`
-    /// for a `String` key.
+    /// For a single-column key, `key` may be any value that the key column's [`eq`](Column::eq)
+    /// accepts, such as a `&str` for a `String` key. For a composite key, pass the generated
+    /// `{Model}Key` struct or a tuple of its field values (owned or by reference).
     ///
     /// ```no_run
     /// # use laravel::model::model;
@@ -663,15 +664,7 @@ impl<M: Model> Builder<M> {
     /// [`Builder::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
-        if M::META.key.is_composite() {
-            let error = crate::error::fail(format!(
-                "`chunk_by_id` doesn't support composite keys on `{}`; use `chunk` with `order_by` or `cursor_paginate`",
-                M::META.name
-            ))
-            .at(Location::caller());
-            return Box::pin(futures_util::stream::once(async { Err(error) }));
-        }
-        self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.expr()))
+        self.chunk_by_id_with(size, Direction::Asc, "chunk_by_id")
     }
 
     /// Streams pages of `size` models like [`Self::chunk_by_id`], but from the largest key down, so
@@ -683,15 +676,7 @@ impl<M: Model> Builder<M> {
     /// [`Self::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id_desc(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
-        if M::META.key.is_composite() {
-            let error = crate::error::fail(format!(
-                "`chunk_by_id_desc` doesn't support composite keys on `{}`; use `chunk` with `order_by` or `cursor_paginate`",
-                M::META.name
-            ))
-            .at(Location::caller());
-            return Box::pin(futures_util::stream::once(async { Err(error) }));
-        }
-        self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.expr().desc()))
+        self.chunk_by_id_with(size, Direction::Desc, "chunk_by_id_desc")
     }
 
     /// Streams models one at a time, fetched in pages of `size` like [`Self::chunk_by_id`].
@@ -701,7 +686,7 @@ impl<M: Model> Builder<M> {
     /// Returns the same errors as [`Self::chunk_by_id`].
     #[track_caller]
     pub fn lazy_by_id(&self, size: u64) -> BoxStream<'static, Result<M>> {
-        one_at_a_time(self.chunk_by_id(size))
+        one_at_a_time(self.chunk_by_id_with(size, Direction::Asc, "lazy_by_id"))
     }
 
     /// Streams models one at a time from the largest key down, fetched in pages of `size` like
@@ -726,7 +711,29 @@ impl<M: Model> Builder<M> {
     /// Returns the same errors as [`Self::chunk_by_id`].
     #[track_caller]
     pub fn lazy_by_id_desc(&self, size: u64) -> BoxStream<'static, Result<M>> {
-        one_at_a_time(self.chunk_by_id_desc(size))
+        one_at_a_time(self.chunk_by_id_with(size, Direction::Desc, "lazy_by_id_desc"))
+    }
+
+    #[track_caller]
+    fn chunk_by_id_with(
+        &self,
+        size: u64,
+        direction: Direction,
+        method: &'static str,
+    ) -> BoxStream<'static, Result<Vec<M>>> {
+        if M::META.key.is_composite() {
+            let error = crate::error::fail(format!(
+                "`{method}` doesn't support composite keys on `{}`; use `chunk` with `order_by` or `cursor_paginate`",
+                M::META.name
+            ))
+            .at(Location::caller());
+            return Box::pin(futures_util::stream::once(async { Err(error) }));
+        }
+        let order = match direction {
+            Direction::Asc => M::META.key.expr().asc(),
+            Direction::Desc => M::META.key.expr().desc(),
+        };
+        self.loading(self.model_rows().chunk_by_id::<M>(size, order))
     }
 
     /// Loads the query's relations into each page of `pages`.

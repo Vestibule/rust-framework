@@ -528,28 +528,36 @@ impl Compiler<'_> {
     /// and `<=>` doesn't accept row constructors, so MySQL and MariaDB compare row items
     /// element-wise.
     fn distinct(&mut self, left: &Expr, right: &Expr, negated: bool) -> Result<()> {
+        let mysql = matches!(self.driver, Driver::MySql | Driver::MariaDb);
+        if mysql {
+            match (&left.0, &right.0) {
+                (ExprKind::Row(left_items), ExprKind::Row(right_items))
+                    if left_items.len() == right_items.len() && !left_items.is_empty() =>
+                {
+                    let separator = if negated { " and " } else { " or " };
+                    let write_items = |compiler: &mut Self| -> Result<()> {
+                        for (index, (left_item, right_item)) in left_items.iter().zip(right_items).enumerate() {
+                            compiler.separator(index, separator);
+                            compiler.distinct(left_item, right_item, negated)?;
+                        }
+                        Ok(())
+                    };
+                    return if left_items.len() > 1 {
+                        self.parenthesized(write_items)
+                    } else {
+                        write_items(self)
+                    };
+                }
+                (ExprKind::Row(_), _) | (_, ExprKind::Row(_)) => {
+                    return Err(crate::error::fail(
+                        "MySQL and MariaDB require matching row values for `is_distinct_from`",
+                    ));
+                }
+                _ => {}
+            }
+        }
         if right.is_null_value() {
             return self.is_null(left, !negated);
-        }
-        let mysql = matches!(self.driver, Driver::MySql | Driver::MariaDb);
-        if mysql
-            && let (ExprKind::Row(left_items), ExprKind::Row(right_items)) = (&left.0, &right.0)
-            && left_items.len() == right_items.len()
-            && !left_items.is_empty()
-        {
-            let separator = if negated { " and " } else { " or " };
-            let write_items = |compiler: &mut Self| -> Result<()> {
-                for (index, (left_item, right_item)) in left_items.iter().zip(right_items).enumerate() {
-                    compiler.separator(index, separator);
-                    compiler.distinct(left_item, right_item, negated)?;
-                }
-                Ok(())
-            };
-            return if left_items.len() > 1 {
-                self.parenthesized(write_items)
-            } else {
-                write_items(self)
-            };
         }
         if mysql && !negated {
             self.sql.push_str("not (");

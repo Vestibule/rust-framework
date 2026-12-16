@@ -174,7 +174,7 @@ Some features only apply to single-column primary keys:
 
 - Composite key fields cannot be `Option<T>` or marked with `#[default]`.
 - `chunk_by_id` and `lazy_by_id` (and their `_desc` variants) return an error on composite-key models; use `chunk` with `order_by` or `cursor_paginate` instead.
-- `#[model(searchable)]`, `#[belongs_to_many]`, `#[morph_one]`, `#[morph_many]`, `#[morph]`, and `of_many` (`latest_of_many` / `oldest_of_many`) require a single-column primary key.
+- `#[model(searchable)]`, `model::Users`, `#[belongs_to_many]`, `#[morph_one]`, `#[morph_many]`, `#[morph_to_many]`, `#[morphed_by_many]`, and `#[morph]` require a single-column primary key, and `of_many` (`latest_of_many` / `oldest_of_many`) requires a single-column primary key on the related model.
 - `#[has_one]` and `#[has_many]` on a composite-key model require an explicit `local_key`, and `#[belongs_to]` targeting a composite-key model requires an explicit `owner_key`.
 
 <a name="defining-fields"></a>

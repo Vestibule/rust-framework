@@ -1486,6 +1486,44 @@ async fn null_safe_comparisons() -> laravel::Result<()> {
     );
     assert_eq!(ids(!pair.is_distinct_from((1_i64, None::<i64>))).await?, [3]);
 
+    // Mixed-type (BIGINT, VARCHAR) row-value null-safe comparisons across every database driver
+    db::query!("CREATE TEMPORARY TABLE qb_mixed_pairs (id BIGINT NOT NULL, a BIGINT NULL, b VARCHAR(255) NULL)")
+        .statement()
+        .await?;
+    db::query!(
+        "INSERT INTO qb_mixed_pairs (id, a, b) VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 1, NULL), (4, NULL, 'x'), (5, NULL, NULL)"
+    )
+    .statement()
+    .await?;
+    let mixed_ids = |condition: db::Condition| {
+        db::table("qb_mixed_pairs")
+            .filter(condition)
+            .order_by("id")
+            .pluck::<i64>("id")
+    };
+    let mixed = db::expr((col("a"), col("b")));
+    assert_eq!(
+        mixed_ids(mixed.clone().is_distinct_from((1_i64, "x"))).await?,
+        [2, 3, 4, 5]
+    );
+    assert_eq!(mixed_ids(!mixed.clone().is_distinct_from((1_i64, "x"))).await?, [1]);
+    assert_eq!(
+        mixed_ids(mixed.clone().is_distinct_from((1_i64, None::<String>))).await?,
+        [1, 2, 4, 5]
+    );
+    assert_eq!(
+        mixed_ids(!mixed.clone().is_distinct_from((1_i64, None::<String>))).await?,
+        [3]
+    );
+    assert_eq!(
+        mixed_ids(mixed.clone().is_distinct_from((None::<i64>, None::<String>))).await?,
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        mixed_ids(!mixed.is_distinct_from((None::<i64>, None::<String>))).await?,
+        [5]
+    );
+
     Ok(())
 }
 
@@ -3021,4 +3059,31 @@ async fn row_value_distinct_executes_with_nulls_on_sqlite() -> laravel::Result<(
     assert_eq!(ids(!pair.is_distinct_from((None::<i64>, None::<String>))).await?, [5]);
 
     Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[test]
+fn row_value_distinct_rejects_unmatched_rows_on_mysql_and_mariadb() {
+    let pair = db::expr((col("user_id"), col("name")));
+
+    for conn in [mysql(), mariadb()] {
+        for condition in [
+            pair.clone().is_distinct_from(1_i64),
+            !pair.clone().is_distinct_from(1_i64),
+            pair.clone().is_distinct_from(None::<i64>),
+            col("user_id").is_distinct_from((1_i64, "theme")),
+            pair.clone().is_distinct_from((1_i64, "theme", 2_i64)),
+        ] {
+            let error = conn
+                .table("user_settings")
+                .filter(condition)
+                .to_sql()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("MySQL and MariaDB require matching row values for `is_distinct_from`"),
+                "unexpected error: {error}"
+            );
+        }
+    }
 }

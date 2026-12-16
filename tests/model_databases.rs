@@ -11,7 +11,7 @@ use laravel::numeric::Decimal;
 use laravel::str::{Ulid, Uuid};
 use laravel::testing::prelude::*;
 use laravel::time::{RoundMode, Timestamp, TimestampRound, Unit};
-use laravel::validation::{Sometimes, Valid};
+use laravel::validation::{Sometimes, Valid, Validate};
 use serde_json::json;
 
 #[model]
@@ -126,6 +126,24 @@ pub struct EditProfile {
     pub bio: Sometimes<Option<String>>,
 }
 
+#[model(table = "workspace_settings", route_key = "slug")]
+#[derive(PartialEq)]
+pub struct WorkspaceSetting {
+    #[key]
+    pub workspace_id: i64,
+    #[key]
+    pub name: String,
+    pub slug: String,
+    pub value: String,
+}
+
+#[derive(serde::Deserialize, Validate)]
+#[validate(anyone)]
+pub struct RenameWorkspaceSetting {
+    #[validate(required, unique(WorkspaceSetting::slug, ignore = route))]
+    pub slug: String,
+}
+
 fn app(connection: ConnectionConfig) -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -137,6 +155,10 @@ fn app(connection: ConnectionConfig) -> Application {
             routing.web(|route| {
                 route.post("/profiles", store_profile);
                 route.patch("/profiles/{profile}", edit_profile);
+                route.put(
+                    "/workspace-settings/{workspace_setting}",
+                    |Valid(input): Valid<RenameWorkspaceSetting>| async move { input.slug },
+                );
             });
         })
         .create()
@@ -1176,8 +1198,162 @@ async fn chunks_by_non_integer_keys(app: Application) -> laravel::Result<()> {
     .await
 }
 
+async fn composite_keys_on_each_database(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("workspace_settings", |table| {
+                table.big_integer("workspace_id");
+                table.string("name");
+                table.string("slug").unique();
+                table.string("value");
+                table.primary(["workspace_id", "name"]);
+            })
+            .await?;
+
+        let mut theme = create!(WorkspaceSetting {
+            workspace_id: 1,
+            name: "theme",
+            slug: "ws1-theme",
+            value: "dark",
+        })
+        .await?;
+        let language = create!(WorkspaceSetting {
+            workspace_id: 1,
+            name: "language",
+            slug: "ws1-lang",
+            value: "en",
+        })
+        .await?;
+        let other = create!(WorkspaceSetting {
+            workspace_id: 2,
+            name: "theme",
+            slug: "ws2-theme",
+            value: "light",
+        })
+        .await?;
+
+        // find and find_or_fail
+        assert_eq!(WorkspaceSetting::find((1, "theme")).await?, Some(theme.clone()));
+        assert_eq!(WorkspaceSetting::find((1, "missing")).await?, None);
+        assert_eq!(WorkspaceSetting::find_or_fail((1, "language")).await?, language);
+
+        // find_many with 1 item and multiple items
+        let single = WorkspaceSetting::find_many([(1, "theme")]).await?;
+        assert_eq!(single, vec![theme.clone()]);
+        let many = WorkspaceSetting::find_many([(1, "theme"), (2, "theme")]).await?;
+        assert_eq!(many.len(), 2);
+        assert!(many.contains(&theme));
+        assert!(many.contains(&other));
+
+        // update! targets only the matching composite key
+        update!(theme { value: "solarized" }).await?;
+        assert_eq!(WorkspaceSetting::find_or_fail((1, "theme")).await?.value, "solarized");
+        assert_eq!(WorkspaceSetting::find_or_fail((1, "language")).await?.value, "en");
+        assert_eq!(WorkspaceSetting::find_or_fail((2, "theme")).await?.value, "light");
+
+        // cursor_paginate orders by every composite key column by default
+        let page1 = WorkspaceSetting::query().cursor_paginate(2).await?;
+        assert_eq!(page1.items().len(), 2);
+        assert!(page1.has_more_pages());
+        let page2 = WorkspaceSetting::query()
+            .cursor_paginate(2)
+            .cursor(page1.next_cursor().unwrap())
+            .await?;
+        assert_eq!(page2.items().len(), 1);
+        assert!(!page2.has_more_pages());
+        let all_keys: Vec<(i64, String)> = page1
+            .items()
+            .iter()
+            .chain(page2.items())
+            .map(|row| (row.workspace_id, row.name.clone()))
+            .collect();
+        assert_eq!(
+            all_keys,
+            vec![
+                (1, "language".to_owned()),
+                (1, "theme".to_owned()),
+                (2, "theme".to_owned()),
+            ]
+        );
+
+        // upsert updates conflicting composite key rows and inserts new ones
+        WorkspaceSetting::upsert(
+            [
+                row!(WorkspaceSetting {
+                    workspace_id: 1,
+                    name: "language",
+                    slug: "ws1-lang",
+                    value: "fr",
+                }),
+                row!(WorkspaceSetting {
+                    workspace_id: 2,
+                    name: "locale",
+                    slug: "ws2-locale",
+                    value: "en-US",
+                }),
+            ],
+            (WorkspaceSetting::workspace_id, WorkspaceSetting::name),
+            [WorkspaceSetting::value],
+        )
+        .await?;
+        assert_eq!(WorkspaceSetting::find_or_fail((1, "language")).await?.value, "fr");
+        assert_eq!(WorkspaceSetting::find_or_fail((2, "locale")).await?.value, "en-US");
+
+        // Unique::ignore_route skips the route model on every database driver
+        app.put("/workspace-settings/ws1-theme")
+            .json(json!({ "slug": "ws1-theme" }))
+            .await
+            .assert_ok()
+            .assert_see("ws1-theme");
+        app.put("/workspace-settings/ws1-theme")
+            .json(json!({ "slug": "ws1-fresh" }))
+            .await
+            .assert_ok()
+            .assert_see("ws1-fresh");
+        app.put("/workspace-settings/ws1-theme")
+            .json(json!({ "slug": "ws1-lang" }))
+            .await
+            .assert_unprocessable();
+
+        // single_table limited update and delete
+        let updated = WorkspaceSetting::query()
+            .order_by(WorkspaceSetting::workspace_id.asc())
+            .order_by(WorkspaceSetting::name.asc())
+            .limit(1)
+            .update()
+            .value("limited-update")
+            .await?;
+        assert_eq!(updated, 1);
+        assert_eq!(
+            WorkspaceSetting::find_or_fail((1, "language")).await?.value,
+            "limited-update"
+        );
+        assert_eq!(WorkspaceSetting::find_or_fail((1, "theme")).await?.value, "solarized");
+
+        let deleted = WorkspaceSetting::query()
+            .order_by(WorkspaceSetting::workspace_id.asc())
+            .order_by(WorkspaceSetting::name.asc())
+            .limit(1)
+            .delete()
+            .await?;
+        assert_eq!(deleted, 1);
+        assert_eq!(WorkspaceSetting::find((1, "language")).await?, None);
+        assert_eq!(WorkspaceSetting::query().count().await?, 3);
+
+        // model.delete() removes only that composite-key row
+        theme.delete().await?;
+        assert_eq!(WorkspaceSetting::find((1, "theme")).await?, None);
+        assert_eq!(WorkspaceSetting::query().count().await?, 2);
+
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
     chunks_by_non_integer_keys => "laravel_model_chunks",
+    composite_keys_on_each_database => "laravel_model_composite_keys",
     models_write_and_load_relations => "laravel_models",
     sometimes_fields_fill_only_what_the_request_sends => "laravel_model_sometimes",
     query_updates_and_doesnt_have_where => "laravel_model_queries",

@@ -3,7 +3,7 @@
 //! This module holds the values that creates and updates set, `delete`, and the methods that find
 //! a row or create it.
 
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::panic::Location;
 
@@ -14,7 +14,7 @@ use super::create::{CreateBuilder, IntoCreate, IntoRow, PASS_PARENTS};
 use super::lifecycle::{Deleted, Draft, fire};
 use super::query::{__query, key_is, query_of, table_of};
 use super::update::Updates;
-use super::{Column, ColumnsOf, Model};
+use super::{Column, ColumnsOf, ComparableTo, Model};
 use crate::Result;
 use crate::auth::RememberToken;
 use crate::db::{Builder, Condition, IntoExpr, Json, Values};
@@ -512,7 +512,7 @@ impl<M> std::fmt::Debug for Assignments<M> {
 
 /// Columns of model `M`, which a model's `upsert` accepts for `unique_by` and `updates`.
 ///
-/// The columns are either an array of columns of one type, or a tuple of up to six columns, such
+/// The columns are either an array of columns of one type, or a tuple of up to eight columns, such
 /// as `(User::email, User::votes)`.
 pub trait Columns<M> {
     /// Returns the columns' names.
@@ -541,7 +541,9 @@ column_tuples!(
     (A 0, B 1, C 2),
     (A 0, B 1, C 2, D 3),
     (A 0, B 1, C 2, D 3, E 4),
-    (A 0, B 1, C 2, D 3, E 4, F 5)
+    (A 0, B 1, C 2, D 3, E 4, F 5),
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6),
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
 );
 
 #[doc(hidden)]
@@ -571,7 +573,7 @@ async fn delete<M: Model>(model: M, location: &'static Location<'static>) -> Res
 #[doc(hidden)]
 #[track_caller]
 pub fn __destroy<M: Model>(
-    keys: impl IntoIterator<Item: Borrow<M::Key> + IntoExpr>,
+    keys: impl IntoIterator<Item: ComparableTo<M::Key>>,
 ) -> impl Future<Output = Result<u64>> + Send {
     let location = Location::caller();
     let models = __query::<M>().find_many(keys);
@@ -894,5 +896,5 @@ pub(super) fn runs(rows: Vec<Values>) -> Vec<Vec<Values>> {
 }
 
 pub fn key_of<M: Model>(model: &M) -> M::Key {
-    M::META.key.get(model).clone()
+    M::META.key.get(model)
 }

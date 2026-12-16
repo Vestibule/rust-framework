@@ -423,6 +423,13 @@ impl Target {
 }
 
 impl Expr {
+    /// Builds a SQL row value such as `(a, b)`, for composite key comparisons.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn __row(items: Vec<Self>) -> Self {
+        Self(ExprKind::Row(items))
+    }
+
     /// `column` qualified with `table`, as [`col`] reads `"{table}.{column}"`, without writing and
     /// parsing that text when neither name holds a `.` or a JSON path.
     pub(crate) fn qualified(table: &str, column: &str) -> Self {
@@ -517,6 +524,7 @@ impl Requalify<'_> {
                 order.iter_mut().for_each(|order| self.expr(&mut order.expr));
             }
             ExprKind::Sequence(matches) => matches.iter_mut().for_each(|condition| self.condition(condition)),
+            ExprKind::Row(items) => items.iter_mut().for_each(|expr| self.expr(expr)),
             ExprKind::Value(_)
             | ExprKind::Excluded(_)
             | ExprKind::Null
@@ -623,6 +631,8 @@ pub(crate) enum ExprKind {
     Sequence(Vec<Condition>),
     /// `row_number() over (partition by .. order by ..)`.
     RowNumber(Vec<Expr>, Vec<Order>),
+    /// A SQL row value, such as `(a, b)`.
+    Row(Vec<Expr>),
     Raw(Raw),
 }
 
@@ -719,6 +729,7 @@ impl Expr {
             }
             ExprKind::Condition(condition) => condition.has_subquery(),
             ExprKind::Sequence(conditions) => conditions.iter().any(Condition::has_subquery),
+            ExprKind::Row(items) => items.iter().any(Self::has_subquery),
             ExprKind::Column(_)
             | ExprKind::Json(_)
             | ExprKind::Value(_)
@@ -1675,6 +1686,36 @@ impl<M> IntoExpr for Builder<M> {
         Expr(ExprKind::Subquery(Arc::new(self.select)))
     }
 }
+
+macro_rules! row_tuples {
+    ($(($($item:ident),+)),+) => { $(
+        impl<$($item: IntoExpr),+> IntoExpr for ($($item,)+) {
+            #[expect(non_snake_case, reason = "the bindings reuse the type parameter names")]
+            fn into_expr(self) -> Expr {
+                let ($($item,)+) = self;
+                Expr(ExprKind::Row(vec![$($item.into_expr()),+]))
+            }
+        }
+
+        impl<$($item: Clone + IntoExpr),+> IntoExpr for &($($item,)+) {
+            #[expect(non_snake_case, reason = "the bindings reuse the type parameter names")]
+            fn into_expr(self) -> Expr {
+                let ($($item,)+) = self;
+                Expr(ExprKind::Row(vec![$($item.clone().into_expr()),+]))
+            }
+        }
+    )+ };
+}
+
+row_tuples!(
+    (A, B),
+    (A, B, C),
+    (A, B, C, D),
+    (A, B, C, D, E),
+    (A, B, C, D, E, F),
+    (A, B, C, D, E, F, G),
+    (A, B, C, D, E, F, G, H)
+);
 
 /// A type that a query accepts where it takes a column. Strings parse as column names, and
 /// expressions pass through unchanged.

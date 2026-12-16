@@ -150,7 +150,7 @@ where
     }
 
     fn __id_column() -> &'static str {
-        M::META.key.name()
+        const { M::META.key.column().name() }
     }
 
     fn __resolve(_: Container) -> impl Future<Output = Result<Arc<Self>>> + Send {

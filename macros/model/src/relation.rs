@@ -371,7 +371,7 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
-        key: &Column,
+        key: Option<&Column>,
         relations: &[Self],
     ) -> syn::Result<(TokenStream, TokenStream, TokenStream)> {
         let Self {
@@ -742,7 +742,7 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
-        key: &Column,
+        key: Option<&Column>,
         relations: &[Self],
     ) -> syn::Result<TokenStream> {
         let mut definition = self.constructor(model, columns, key, relations)?;
@@ -756,7 +756,7 @@ impl Relation {
         let related = &self.related;
         let column = match column {
             Some(column) => column.to_token_stream(),
-            None => quote!(<#related as ::laravel::model::Model>::META.key),
+            None => quote!(<#related as ::laravel::model::Model>::META.key.column()),
         };
         let aggregate = if *max { quote!(max) } else { quote!(min) };
         let of_many = quote_spanned!(column.span()=> ::laravel::model::OfMany::#aggregate::<#related, _>(#column));
@@ -769,7 +769,7 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
-        key: &Column,
+        key: Option<&Column>,
         relations: &[Self],
     ) -> syn::Result<TokenStream> {
         let Self { ident, ty, related, .. } = self;
@@ -810,6 +810,15 @@ impl Relation {
                 }
             }
             Kind::HasOne | Kind::HasMany | Kind::MorphOne | Kind::MorphMany => {
+                if key.is_none() && matches!(self.kind, Kind::MorphOne | Kind::MorphMany) {
+                    return Err(syn::Error::new_spanned(
+                        ident,
+                        format!(
+                            "`#[{}]` requires a model with a single-column key",
+                            self.kind.attribute()
+                        ),
+                    ));
+                }
                 let local = match self.option("local_key") {
                     Some(local) => columns
                         .iter()
@@ -817,7 +826,15 @@ impl Relation {
                         .ok_or_else(|| {
                             syn::Error::new_spanned(local, format!("no field is named `{}`", local.value()))
                         })?,
-                    None => key,
+                    None => key.ok_or_else(|| {
+                        syn::Error::new_spanned(
+                            ident,
+                            format!(
+                                "`#[{}]` on a model with a composite key needs an explicit `local_key = \"..\"`",
+                                self.kind.attribute()
+                            ),
+                        )
+                    })?,
                 };
                 let foreign = match self.option("foreign_key") {
                     Some(foreign) => syntax::field_ident(foreign)?,
@@ -892,14 +909,23 @@ impl Relation {
                     _ => self.join_table(&foreign_join_key, &related_join_key, &parent, &related_name)?,
                 };
                 let model_trait = quote!(::laravel::model::Model);
+                let key = key.ok_or_else(|| {
+                    syn::Error::new_spanned(
+                        ident,
+                        format!(
+                            "`#[{}]` requires a model with a single-column key",
+                            self.kind.attribute()
+                        ),
+                    )
+                })?;
                 let key_ident = &key.ident;
                 quote! {
                     ::laravel::model::Definition::<#model, #related, <#model as #model_trait>::Key, #ty>::belongs_to_many(
                         #name,
                         #table,
-                        <#model as #model_trait>::META.key.name(),
+                        <#model as #model_trait>::META.key.column().name(),
                         |__laravel_model| ::core::option::Option::Some(&__laravel_model.#key_ident),
-                        <#related as #model_trait>::META.key.name(),
+                        <#related as #model_trait>::META.key.column().name(),
                         #field,
                     )
                 }
@@ -955,9 +981,11 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
+        has_route_key: bool,
     ) -> syn::Result<Option<(TokenStream, TokenStream)>> {
-        // A relation that picks one of many rows doesn't say which rows a parent owns...
-        if self.kind == Kind::MorphTo || self.of_many.is_some() {
+        // A relation that picks one of many rows doesn't say which rows a parent owns, and a model
+        // without a route key can neither be a scoped route parent nor child...
+        if self.kind == Kind::MorphTo || self.of_many.is_some() || !has_route_key {
             return Ok(None);
         }
         let field = self.ident.unraw().to_string();
@@ -972,22 +1000,33 @@ impl Relation {
                 > + ::core::marker::Send + 'a,
             >>
         };
-        let (child, parent, side, body) = if self.kind == Kind::BelongsTo {
+        let (child, parent, parent_parameter, side, body) = if self.kind == Kind::BelongsTo {
             let foreign = &self.foreign_key(columns)?.name;
             let owner = self.owner()?;
             let static_name = self.static_name(model);
+            let route_scope = quote!(::laravel::model::__route_scope);
             let body = quote! {
-                ::laravel::model::__scope_owned::<#model, #related, _>(
+                use #route_scope::{Routable as _, Unroutable as _};
+                (&#route_scope::Parent::<#related>(::core::marker::PhantomData)).scope_owned::<#model, _>(
                     #static_name, #foreign, #owner, __laravel_parent, __laravel_grandparents,
                 )
             };
-            (quote!(#model), quote!(#related), quote!(Child), body)
+            let parent_parameter = quote! {
+                || {
+                    use #route_scope::{Routable as _, Unroutable as _};
+                    (&#route_scope::Parent::<#related>(::core::marker::PhantomData)).parameter()
+                }
+            };
+            (quote!(#model), quote!(#related), parent_parameter, quote!(Child), body)
         } else {
             let static_name = self.static_name(model);
             let body = quote! {
                 ::laravel::model::__scope_through::<#model, #related>(#static_name, __laravel_parent, __laravel_grandparents)
             };
-            (quote!(#related), quote!(#model), quote!(Parent), body)
+            let parent_parameter = quote! {
+                || ::core::option::Option::Some(<#model as ::laravel::routing::RouteModel>::PARAMETER)
+            };
+            (quote!(#related), quote!(#model), parent_parameter, quote!(Parent), body)
         };
 
         let method_tokens = quote! {
@@ -1005,7 +1044,7 @@ impl Relation {
                 ::laravel::model::__RouteScope {
                     child: ::core::any::TypeId::of::<#child>,
                     parent: ::core::any::TypeId::of::<#parent>,
-                    parent_parameter: <#parent as ::laravel::routing::RouteModel>::PARAMETER,
+                    parent_parameter: #parent_parameter,
                     side: ::laravel::model::__Side::#side,
                     field: #field,
                     name: #name,
@@ -1026,7 +1065,7 @@ impl Relation {
                 let owner = syntax::field_ident(owner)?;
                 quote!(#related::#owner)
             }
-            None => quote!(<#related as ::laravel::model::Model>::META.key),
+            None => quote!(<#related as ::laravel::model::Model>::META.key.column()),
         })
     }
 

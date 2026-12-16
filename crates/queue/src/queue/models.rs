@@ -53,7 +53,7 @@ impl<M: Model> Group for Rows<M> {
                 for model in query.use_write_connection().find_many(keys).await? {
                     self.found.insert(
                         QueuedKey {
-                            key: M::META.key.get(&model).clone(),
+                            key: M::META.key.get(&model),
                             connection: connection.map(str::to_owned),
                         },
                         model,

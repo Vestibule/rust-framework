@@ -395,7 +395,7 @@ impl<M: Searchable> Query<M> {
         let search = self.clone();
         Box::pin(returned_here(async move {
             match search.prepare().await? {
-                Prepared::Database(query) => query.pluck(M::META.key).await,
+                Prepared::Database(query) => query.pluck(M::META.key.column()).await,
                 Prepared::Fused(rankings) => decode::<M>(&rankings.window(0, search.limit).keys),
                 Prepared::Engine(engine, request) => {
                     decode::<M>(&engine.search(&Index::of::<M>(), &request).await?.keys)
@@ -642,9 +642,9 @@ impl<M: Searchable> Query<M> {
                 let min_similarity = min_similarity.unwrap_or(semantic::DEFAULT_MIN_SIMILARITY);
                 let meaning = engine::database::semantic(base, &self.filters, vector, min_similarity, &window);
                 Prepared::Fused(Rankings {
-                    text: keys_of::<M>(&text.pluck(M::META.key).await?)?,
+                    text: keys_of::<M>(&text.pluck(M::META.key.column()).await?)?,
                     text_weight: *text_weight,
-                    semantic: keys_of::<M>(&meaning.pluck(M::META.key).await?)?,
+                    semantic: keys_of::<M>(&meaning.pluck(M::META.key.column()).await?)?,
                     semantic_weight: *semantic_weight,
                 })
             }
@@ -705,7 +705,7 @@ async fn load<M: Searchable>(base: &Builder<M>, keys: Vec<Json>) -> Result<Vec<M
     let models = base.find_many(keys).await?;
     let mut by_key = HashMap::with_capacity(models.len());
     for model in models {
-        by_key.insert(key_json::<M>(M::META.key.get(&model))?.to_string(), model);
+        by_key.insert(key_json::<M>(&M::META.key.get(&model))?.to_string(), model);
     }
 
     Ok(order.iter().filter_map(|key| by_key.remove(key)).collect())

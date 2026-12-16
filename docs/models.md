@@ -116,7 +116,7 @@ Laravel infers table, primary key, and column names by convention, so most model
 | --- | --- | --- |
 | Connection | The default connection | `#[model(connection = "directory")]` |
 | Table | The struct's name in snake case, made plural: `BlogPost` is `blog_posts`, and `Category` is `categories` | `#[model(table = "people")]` |
-| Key | The `id` field | `#[key]` on another field |
+| Key | The `id` field | `#[key]` on one or more fields |
 | Column | The field's name | `#[column("is_admin")]` on the field |
 | Route key | The key | `#[model(route_key = "slug")]` |
 
@@ -147,6 +147,35 @@ Laravel determines how new primary keys are generated from the key field's type.
 | `Uuid` | `create` generates a time-ordered version 7 UUID |
 | `Ulid` | `create` generates a ULID |
 | `String` | Must be provided explicitly when creating the model |
+
+#### Composite primary keys
+
+When a table's primary key spans several columns (up to 8), mark each key field with `#[key]`:
+
+```rust
+use laravel::model::{model, update};
+
+#[model]
+pub struct UserSetting {
+    #[key]
+    pub user_id: i64,
+    #[key]
+    pub name: String,
+    pub value: String,
+}
+
+let mut theme = UserSetting::find_or_fail((1, "theme")).await?;
+update!(theme { value: "light" }).await?;
+```
+
+`#[model]` generates a `{Model}Key` struct (such as `UserSettingKey`) that converts from a tuple of its fields, so `find`, `find_or_fail`, `find_many`, and `destroy` accept either a tuple or the key struct. Every key column (except `created_at` and `updated_at` timestamps, which are set automatically) must be provided when creating a row, and `update!`, `delete`, `fresh`, `refresh`, and `is` match on every key column. Route model binding requires an explicit `#[model(route_key = "..")]` on models with a composite key.
+
+Some features only apply to single-column primary keys:
+
+- Composite key fields cannot be `Option<T>` or marked with `#[default]`.
+- `chunk_by_id` and `lazy_by_id` (and their `_desc` variants) return an error on composite-key models; use `chunk` with `order_by` or `cursor_paginate` instead.
+- `#[model(searchable)]`, `model::Users`, `#[belongs_to_many]`, `#[morph_one]`, `#[morph_many]`, `#[morph_to_many]`, `#[morphed_by_many]`, and `#[morph]` require a single-column primary key, and `of_many` (`latest_of_many` / `oldest_of_many`) requires a single-column primary key on the related model.
+- `#[has_one]` and `#[has_many]` on a composite-key model require an explicit `local_key`, and `#[belongs_to]` targeting a composite-key model requires an explicit `owner_key`.
 
 <a name="defining-fields"></a>
 ### Defining fields

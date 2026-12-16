@@ -12,7 +12,7 @@ use super::join_row::{JoinItem, JoinRow, JoinValues, Joined, JoinedQuery};
 use super::relation::{AnyRelation, JoinMorph, JoinTable};
 use super::{__create_many, CreateBuilder, CreateMany, IntoCreate, Model, Timestamps};
 use crate::Result;
-use crate::db::{Builder, Condition, Source, Values, col};
+use crate::db::{Builder, Condition, Decode, Source, Values, col};
 use crate::error::ErrorInternals as _;
 use crate::str::Str;
 
@@ -90,7 +90,7 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
 
         Self {
             table,
-            parent: P::META.key.get(parent).clone(),
+            parent: P::META.key.get(parent),
             query: relation.query(parent),
             filter,
             join_values,
@@ -144,7 +144,7 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
         let location = create.location();
         let create = create.through_query(self.query.clone());
         create.after(move |model| {
-            let key = N::META.key.get(model).clone();
+            let key = N::META.key.get(model);
             Box::pin(relation.insert_rows(vec![(key, values)], location))
         })
     }
@@ -238,7 +238,12 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
     const fn timestamps(&self) -> Timestamps {
         Timestamps::new(self.table.created_at, self.table.updated_at)
     }
+}
 
+impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J>
+where
+    N::Key: Decode,
+{
     /// Deletes the join rows of `related` and returns the number of deleted rows.
     ///
     /// # Errors
@@ -420,8 +425,8 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
                 .clone()
                 .called_at(location)
                 .use_write_connection()
-                .order_by(N::META.key)
-                .pluck(N::META.key),
+                .order_by(N::META.key.column())
+                .pluck(N::META.key.column()),
             None => self
                 .table(location)
                 .use_write_connection()
@@ -486,7 +491,9 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
             Ok(changes)
         }
     }
+}
 
+impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
     /// Returns a query of the parent's join rows, whose updates set the join row's `updated_at`.
     fn table(&self, location: &'static Location<'static>) -> Builder {
         let JoinTable {
@@ -768,13 +775,13 @@ where
 /// A related model that a query loaded with its join row.
 impl<N: Model, J: JoinRow, V> IntoKeys<N, V> for Joined<N, J> {
     fn __push_keys(self, rows: &mut JoinRows<N>) {
-        rows.push(N::META.key.get(&self.model).clone());
+        rows.push(N::META.key.get(&self.model));
     }
 }
 
 impl<N: Model, J: JoinRow, V> IntoKeys<N, V> for &Joined<N, J> {
     fn __push_keys(self, rows: &mut JoinRows<N>) {
-        rows.push(N::META.key.get(&self.model).clone());
+        rows.push(N::META.key.get(&self.model));
     }
 }
 

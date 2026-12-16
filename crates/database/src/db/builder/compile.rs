@@ -178,14 +178,16 @@ enum Group {
     Or,
 }
 
-/// How the values compared with a JSON path bind.
-#[derive(Clone, Copy, Eq, PartialEq)]
+/// How the values compared with a JSON path or row value bind.
+#[derive(Clone, Eq, PartialEq)]
 enum Operand {
     Plain,
     /// PostgreSQL compares non-text values with `jsonb`, as JSON.
     Jsonb,
     /// MySQL extracts JSON booleans as the text `true` and `false`.
     BooleanText,
+    /// Element-wise operands for a row value comparison.
+    Row(Vec<Operand>),
 }
 
 impl Compiler<'_> {
@@ -448,7 +450,7 @@ impl Compiler<'_> {
     fn compare(&mut self, left: &Expr, operator: Operator, right: &Expr) -> Result<()> {
         let operand = self.compared(left, &[right])?;
         self.sql.push_str(operator_sql(operator));
-        self.operand(right, operand)
+        self.operand(right, &operand)
     }
 
     /// Compare two tuples lexicographically. PostgreSQL and SQLite use a row comparison so a
@@ -472,7 +474,7 @@ impl Compiler<'_> {
                 self.sql.push(')');
                 self.sql.push_str(operator_sql(operator));
                 self.sql.push('(');
-                for (index, ((_, right), operand)) in pairs.iter().zip(operands).enumerate() {
+                for (index, ((_, right), operand)) in pairs.iter().zip(&operands).enumerate() {
                     self.separator(index, ", ");
                     self.operand(right, operand)?;
                 }
@@ -524,12 +526,30 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// A null-safe comparison. MySQL has only the null-safe equality `<=>`, so it negates that.
+    /// A null-safe comparison. MySQL has only the null-safe equality `<=>`, so it negates that,
+    /// and `<=>` doesn't accept row constructors, so MySQL and MariaDB compare row items
+    /// element-wise.
     fn distinct(&mut self, left: &Expr, right: &Expr, negated: bool) -> Result<()> {
+        validate_distinct_rows(left, right)?;
+        let mysql = matches!(self.driver, Driver::MySql | Driver::MariaDb);
+        if mysql && let (ExprKind::Row(left_items), ExprKind::Row(right_items)) = (&left.0, &right.0) {
+            let separator = if negated { " and " } else { " or " };
+            let write_items = |compiler: &mut Self| -> Result<()> {
+                for (index, (left_item, right_item)) in left_items.iter().zip(right_items).enumerate() {
+                    compiler.separator(index, separator);
+                    compiler.distinct(left_item, right_item, negated)?;
+                }
+                Ok(())
+            };
+            return if left_items.len() > 1 {
+                self.parenthesized(write_items)
+            } else {
+                write_items(self)
+            };
+        }
         if right.is_null_value() {
             return self.is_null(left, !negated);
         }
-        let mysql = matches!(self.driver, Driver::MySql | Driver::MariaDb);
         if mysql && !negated {
             self.sql.push_str("not (");
         }
@@ -541,7 +561,7 @@ impl Compiler<'_> {
             (Driver::Sqlite, true) => " is ",
             (Driver::MySql | Driver::MariaDb, _) => " <=> ",
         });
-        self.operand(right, operand)?;
+        self.operand(right, &operand)?;
         if mysql && !negated {
             self.sql.push(')');
         }
@@ -559,7 +579,7 @@ impl Compiler<'_> {
                 self.sql.push_str(if negated { " not in (" } else { " in (" });
                 for (index, item) in items.iter().enumerate() {
                     self.separator(index, ", ");
-                    self.operand(item, operand)?;
+                    self.operand(item, &operand)?;
                 }
                 self.sql.push(')');
             }
@@ -576,9 +596,9 @@ impl Compiler<'_> {
     fn between(&mut self, expr: &Expr, low: &Expr, high: &Expr, negated: bool) -> Result<()> {
         let operand = self.compared(expr, &[low, high])?;
         self.sql.push_str(if negated { " not between " } else { " between " });
-        self.operand(low, operand)?;
+        self.operand(low, &operand)?;
         self.sql.push_str(" and ");
-        self.operand(high, operand)
+        self.operand(high, &operand)
     }
 
     fn like(&mut self, expr: &Expr, pattern: &Expr, escape: Escape, case: Case, negated: bool) -> Result<()> {
@@ -642,25 +662,58 @@ impl Compiler<'_> {
 
     /// Write the left side of a comparison, and decide how the values compared with it bind.
     fn compared(&mut self, left: &Expr, values: &[&Expr]) -> Result<Operand> {
-        let Expr(ExprKind::Json(path)) = left else {
-            self.expr(left)?;
-            return Ok(Operand::Plain);
-        };
-        let operand = match self.driver {
-            Driver::Postgres if values.iter().all(|value| is_json_scalar(value)) => Operand::Jsonb,
-            Driver::MySql | Driver::MariaDb => Operand::BooleanText,
-            Driver::Postgres | Driver::Sqlite => Operand::Plain,
-        };
-        self.json_read(path, operand == Operand::Jsonb)?;
-
-        Ok(operand)
+        match &left.0 {
+            ExprKind::Json(path) => {
+                let operand = match self.driver {
+                    Driver::Postgres if values.iter().all(|value| is_json_scalar(value)) => Operand::Jsonb,
+                    Driver::MySql | Driver::MariaDb => Operand::BooleanText,
+                    Driver::Postgres | Driver::Sqlite => Operand::Plain,
+                };
+                self.json_read(path, operand == Operand::Jsonb)?;
+                Ok(operand)
+            }
+            ExprKind::Row(left_items)
+                if !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|value| matches!(&value.0, ExprKind::Row(items) if items.len() == left_items.len())) =>
+            {
+                let mut operands = Vec::with_capacity(left_items.len());
+                self.sql.push('(');
+                for (index, left_item) in left_items.iter().enumerate() {
+                    self.separator(index, ", ");
+                    let item_values: Vec<&Expr> = values
+                        .iter()
+                        .map(|value| match &value.0 {
+                            ExprKind::Row(items) => &items[index],
+                            _ => unreachable!("checked above"),
+                        })
+                        .collect();
+                    operands.push(self.compared(left_item, &item_values)?);
+                }
+                self.sql.push(')');
+                Ok(Operand::Row(operands))
+            }
+            _ => {
+                self.expr(left)?;
+                Ok(Operand::Plain)
+            }
+        }
     }
 
-    fn operand(&mut self, expr: &Expr, operand: Operand) -> Result<()> {
+    fn operand(&mut self, expr: &Expr, operand: &Operand) -> Result<()> {
         match (&expr.0, operand) {
             (ExprKind::Value(value), Operand::Jsonb) => self.bind(Value::Json(Some(value.to_encoded_json()?))),
             (ExprKind::Value(Value::Boolean(Some(value))), Operand::BooleanText) => {
                 self.bind(Value::Text(Some(if *value { "true" } else { "false" }.into())));
+            }
+            (ExprKind::Row(items), Operand::Row(operands)) if items.len() == operands.len() => {
+                self.sql.push('(');
+                for (index, (item, op)) in items.iter().zip(operands).enumerate() {
+                    self.separator(index, ", ");
+                    self.operand(item, op)?;
+                }
+                self.sql.push(')');
             }
             _ => self.expr(expr)?,
         }
@@ -764,6 +817,7 @@ impl Compiler<'_> {
                     compiler.order_by(order, false)
                 })?;
             }
+            ExprKind::Row(items) => self.parenthesized(|compiler| compiler.list(items))?,
             ExprKind::Raw(raw) => self.raw(raw)?,
         }
 
@@ -1646,6 +1700,28 @@ fn glob_pattern(pattern: &str, escape: Escape) -> String {
     }
 
     glob
+}
+
+/// Recursively validates that every `ExprKind::Row` in an `is_distinct_from` comparison pairs
+/// with a non-empty `ExprKind::Row` of identical length.
+fn validate_distinct_rows(left: &Expr, right: &Expr) -> Result<()> {
+    match (&left.0, &right.0) {
+        (ExprKind::Row(left_items), ExprKind::Row(right_items)) => {
+            if left_items.is_empty() || left_items.len() != right_items.len() {
+                return Err(crate::error::fail(
+                    "`is_distinct_from` requires matching non-empty row values",
+                ));
+            }
+            for (left_item, right_item) in left_items.iter().zip(right_items) {
+                validate_distinct_rows(left_item, right_item)?;
+            }
+            Ok(())
+        }
+        (ExprKind::Row(_), _) | (_, ExprKind::Row(_)) => Err(crate::error::fail(
+            "`is_distinct_from` requires matching non-empty row values",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A non-null value that isn't text, which PostgreSQL compares with a JSON path as `jsonb`.

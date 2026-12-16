@@ -23,7 +23,7 @@ pub use self::query::Query;
 pub use self::sync::__Registration;
 pub use self::sync::{IntoSync, check_registrations, listen, sync, without_syncing};
 
-use crate::db::{Builder, BuilderInternals as _};
+use crate::db::{Builder, BuilderInternals as _, Decode};
 use crate::model::{Changes, Model};
 
 /// A model whose rows a search can find, declared with `#[model(searchable)]`.
@@ -50,7 +50,7 @@ use crate::model::{Changes, Model};
     label = "expected `impl Searchable for {Self}`",
     note = "add `impl laravel::search::Searchable for {Self} {{}}`, or remove `searchable` from `#[model(..)]`"
 )]
-pub trait Searchable: Model + __Declared {
+pub trait Searchable: Model<Key: Decode> + __Declared {
     /// Narrow the query that decides which rows the index holds.
     ///
     /// Syncing and importing read rows through this query, and a search on the `database` engine
@@ -79,9 +79,9 @@ pub trait Searchable: Model + __Declared {
             return true;
         }
 
-        changes
-            .columns()
-            .any(|column| column == Self::META.key.name() || Self::__FIELDS.iter().any(|field| field.name == column))
+        changes.columns().any(|column| {
+            column == Self::META.key.column().name() || Self::__FIELDS.iter().any(|field| field.name == column)
+        })
     }
 
     /// The text that a sync embeds for this row, for a model that declares

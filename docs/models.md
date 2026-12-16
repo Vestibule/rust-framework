@@ -168,7 +168,7 @@ let mut theme = UserSetting::find_or_fail((1, "theme")).await?;
 update!(theme { value: "light" }).await?;
 ```
 
-`#[model]` generates a `{Model}Key` struct (such as `UserSettingKey`) that converts from a tuple of its fields, so `find`, `find_or_fail`, `find_many`, and `destroy` accept either a tuple or the key struct. Every key column must be provided when creating a row, and `update!`, `delete`, `fresh`, `refresh`, and `is` match on every key column. Route model binding requires an explicit `#[model(route_key = "..")]` on models with a composite key.
+`#[model]` generates a `{Model}Key` struct (such as `UserSettingKey`) that converts from a tuple of its fields, so `find`, `find_or_fail`, `find_many`, and `destroy` accept either a tuple or the key struct. Every key column (except `created_at` and `updated_at` timestamps, which are set automatically) must be provided when creating a row, and `update!`, `delete`, `fresh`, `refresh`, and `is` match on every key column. Route model binding requires an explicit `#[model(route_key = "..")]` on models with a composite key.
 
 Some features only apply to single-column primary keys:
 

@@ -3083,6 +3083,8 @@ fn row_value_distinct_rejects_unmatched_rows_across_dialects() {
             col("user_id").is_distinct_from((1_i64, "theme")),
             pair.clone().is_distinct_from((1_i64, "theme", 2_i64)),
             db::Expr::__row(vec![]).is_distinct_from(db::Expr::__row(vec![])),
+            db::expr((col("a"), (col("b"), col("c")))).is_distinct_from((1_i64, 2_i64)),
+            db::expr((col("a"), db::Expr::__row(vec![]))).is_distinct_from((1_i64, db::Expr::__row(vec![]))),
         ] {
             assert_error(
                 &conn.table("user_settings").filter(condition),
@@ -3090,4 +3092,38 @@ fn row_value_distinct_rejects_unmatched_rows_across_dialects() {
             );
         }
     }
+}
+
+#[test]
+fn row_values_with_json_paths_bind_element_wise_across_dialects() {
+    let pair = db::expr((col("meta->a"), col("meta->b")));
+
+    #[cfg(feature = "database-postgres")]
+    {
+        assert_sql(
+            &postgres().table("docs").filter(pair.clone().eq((1_i64, true))),
+            r#"select * from "docs" where (nullif("meta"::jsonb->'a', 'null'::jsonb), nullif("meta"::jsonb->'b', 'null'::jsonb)) = ($1, $2)"#,
+            &[Value::json(json!(1)), Value::json(json!(true))],
+        );
+        assert_sql(
+            &postgres()
+                .table("docs")
+                .filter(pair.clone().is_distinct_from((1_i64, true))),
+            r#"select * from "docs" where (nullif("meta"::jsonb->'a', 'null'::jsonb), nullif("meta"::jsonb->'b', 'null'::jsonb)) is distinct from ($1, $2)"#,
+            &[Value::json(json!(1)), Value::json(json!(true))],
+        );
+    }
+
+    #[cfg(feature = "database-mysql")]
+    assert_sql(
+        &mysql().table("docs").filter(pair.eq((1_i64, true))),
+        concat!(
+            "select * from `docs` where ",
+            "(case when json_type(json_extract(`meta`, '$.\"a\"')) <> json_type('null') ",
+            "then json_unquote(json_extract(`meta`, '$.\"a\"')) end, ",
+            "case when json_type(json_extract(`meta`, '$.\"b\"')) <> json_type('null') ",
+            "then json_unquote(json_extract(`meta`, '$.\"b\"')) end) = (?, ?)",
+        ),
+        &[value(1_i64), text("true")],
+    );
 }

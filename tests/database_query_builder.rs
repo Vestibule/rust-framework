@@ -2798,10 +2798,47 @@ fn row_values_compile_for_comparisons_and_lists() {
     assert_sql(
         &postgres()
             .table("user_settings")
-            .filter(pair.is_in([(1_i64, "theme"), (2_i64, "language")])),
+            .filter(pair.clone().is_in([(1_i64, "theme"), (2_i64, "language")])),
         r#"select * from "user_settings" where ("user_id", "name") in (($1, $2), ($3, $4))"#,
         &[value(1_i64), text("theme"), value(2_i64), text("language")],
     );
+
+    #[cfg(feature = "database-mysql")]
+    for conn in [mysql(), mariadb()] {
+        assert_sql(
+            &conn.table("user_settings").filter(pair.clone().eq((1_i64, "theme"))),
+            "select * from `user_settings` where (`user_id`, `name`) = (?, ?)",
+            &[value(1_i64), text("theme")],
+        );
+        assert_sql(
+            &conn
+                .table("user_settings")
+                .filter(pair.clone().is_in([(1_i64, "theme")])),
+            "select * from `user_settings` where (`user_id`, `name`) in ((?, ?))",
+            &[value(1_i64), text("theme")],
+        );
+        assert_sql(
+            &conn
+                .table("user_settings")
+                .filter(pair.clone().is_in([(1_i64, "theme"), (2_i64, "language")])),
+            "select * from `user_settings` where (`user_id`, `name`) in ((?, ?), (?, ?))",
+            &[value(1_i64), text("theme"), value(2_i64), text("language")],
+        );
+        assert_sql(
+            &conn
+                .table("user_settings")
+                .filter(pair.clone().is_not_in([(1_i64, "theme")])),
+            "select * from `user_settings` where (`user_id`, `name`) not in ((?, ?))",
+            &[value(1_i64), text("theme")],
+        );
+        assert_sql(
+            &conn
+                .table("user_settings")
+                .filter(pair.clone().is_in(Vec::<(i64, &str)>::new())),
+            "select * from `user_settings` where 0 = 1",
+            &[],
+        );
+    }
 }
 
 #[tokio::test]

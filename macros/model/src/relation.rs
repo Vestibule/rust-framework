@@ -810,6 +810,15 @@ impl Relation {
                 }
             }
             Kind::HasOne | Kind::HasMany | Kind::MorphOne | Kind::MorphMany => {
+                if key.is_none() && matches!(self.kind, Kind::MorphOne | Kind::MorphMany) {
+                    return Err(syn::Error::new_spanned(
+                        ident,
+                        format!(
+                            "`#[{}]` requires a model with a single-column key",
+                            self.kind.attribute()
+                        ),
+                    ));
+                }
                 let local = match self.option("local_key") {
                     Some(local) => columns
                         .iter()
@@ -974,11 +983,9 @@ impl Relation {
         columns: &[Column],
         has_route_key: bool,
     ) -> syn::Result<Option<(TokenStream, TokenStream)>> {
-        // A relation that picks one of many rows doesn't say which rows a parent owns...
-        if self.kind == Kind::MorphTo || self.of_many.is_some() {
-            return Ok(None);
-        }
-        if self.kind != Kind::BelongsTo && !has_route_key {
+        // A relation that picks one of many rows doesn't say which rows a parent owns, and a model
+        // without a route key can neither be a scoped route parent nor child...
+        if self.kind == Kind::MorphTo || self.of_many.is_some() || !has_route_key {
             return Ok(None);
         }
         let field = self.ident.unraw().to_string();
@@ -993,22 +1000,33 @@ impl Relation {
                 > + ::core::marker::Send + 'a,
             >>
         };
-        let (child, parent, side, body) = if self.kind == Kind::BelongsTo {
+        let (child, parent, parent_parameter, side, body) = if self.kind == Kind::BelongsTo {
             let foreign = &self.foreign_key(columns)?.name;
             let owner = self.owner()?;
             let static_name = self.static_name(model);
+            let route_scope = quote!(::laravel::model::__route_scope);
             let body = quote! {
-                ::laravel::model::__scope_owned::<#model, #related, _>(
+                use #route_scope::{Routable as _, Unroutable as _};
+                (&#route_scope::Parent::<#related>(::core::marker::PhantomData)).scope_owned::<#model, _>(
                     #static_name, #foreign, #owner, __laravel_parent, __laravel_grandparents,
                 )
             };
-            (quote!(#model), quote!(#related), quote!(Child), body)
+            let parent_parameter = quote! {
+                || {
+                    use #route_scope::{Routable as _, Unroutable as _};
+                    (&#route_scope::Parent::<#related>(::core::marker::PhantomData)).parameter()
+                }
+            };
+            (quote!(#model), quote!(#related), parent_parameter, quote!(Child), body)
         } else {
             let static_name = self.static_name(model);
             let body = quote! {
                 ::laravel::model::__scope_through::<#model, #related>(#static_name, __laravel_parent, __laravel_grandparents)
             };
-            (quote!(#related), quote!(#model), quote!(Parent), body)
+            let parent_parameter = quote! {
+                || ::core::option::Option::Some(<#model as ::laravel::routing::RouteModel>::PARAMETER)
+            };
+            (quote!(#related), quote!(#model), parent_parameter, quote!(Parent), body)
         };
 
         let method_tokens = quote! {
@@ -1026,7 +1044,7 @@ impl Relation {
                 ::laravel::model::__RouteScope {
                     child: ::core::any::TypeId::of::<#child>,
                     parent: ::core::any::TypeId::of::<#parent>,
-                    parent_parameter: <#parent as ::laravel::routing::RouteModel>::PARAMETER,
+                    parent_parameter: #parent_parameter,
                     side: ::laravel::model::__Side::#side,
                     field: #field,
                     name: #name,

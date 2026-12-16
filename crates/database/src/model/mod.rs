@@ -192,8 +192,8 @@ pub struct Field<M> {
     pub value: for<'a> fn(&'a M) -> Value<'a>,
     /// Whether a create must set the column.
     ///
-    /// A create must set every column except `Option` columns, `#[default]` columns, the key, and
-    /// the timestamps.
+    /// A create must set every column except `Option` columns, `#[default]` columns, a
+    /// single-column key, and the timestamps. Every column of a composite key is required.
     pub required: bool,
     /// The `#[belongs_to]` relations that set the column. The error for a missing column names
     /// them.

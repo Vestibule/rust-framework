@@ -41,7 +41,7 @@ type ScopeQuery = for<'a> fn(&'a __Parameter, &'a [__Parameter]) -> BoxFuture<'a
 pub struct __RouteScope {
     pub child: fn() -> TypeId,
     pub parent: fn() -> TypeId,
-    pub parent_parameter: &'static str,
+    pub parent_parameter: fn() -> Option<&'static str>,
     pub side: __Side,
     /// The relationship's field, such as `posts`.
     pub field: &'static str,
@@ -158,7 +158,7 @@ pub async fn __find_in_route<M: Model>(
 fn scope(child: TypeId, param: &__Parameter, parent: &__Parameter) -> Result<Option<&'static __RouteScope>> {
     let scopes: Vec<&__RouteScope> = inventory::iter::<__RouteScope>
         .into_iter()
-        .filter(|scope| (scope.child)() == child)
+        .filter(|scope| (scope.child)() == child && (scope.parent_parameter)().is_some())
         .collect();
     let named: Vec<TypeId> = scopes
         .iter()
@@ -167,7 +167,7 @@ fn scope(child: TypeId, param: &__Parameter, parent: &__Parameter) -> Result<Opt
         .collect();
     let between: Vec<&__RouteScope> = scopes
         .into_iter()
-        .filter(|scope| scope.parent_parameter == parent.name || named.contains(&(scope.parent)()))
+        .filter(|scope| (scope.parent_parameter)() == Some(parent.name.as_str()) || named.contains(&(scope.parent)()))
         .collect();
     let plural = param.name.plural();
     let find = |side: __Side, field: &str| {
@@ -336,5 +336,105 @@ pub mod __route_field {
             "`{}` has no `{field}` field for a route to find it by, as `{{..:{field}}}` asks",
             M::META.name
         )
+    }
+}
+
+/// How `#[model]` dispatches child-side (`#[belongs_to]`) route scopes when the parent model may
+/// or may not implement [`RouteModel`] (such as a composite-key model without `route_key`).
+///
+/// Autoref specialization on `&Parent<P>` picks [`Routable`] when `P: RouteModel` and
+/// [`Unroutable`] otherwise.
+#[doc(hidden)]
+pub mod __route_scope {
+    use std::any::Any;
+    use std::marker::PhantomData;
+
+    use futures_util::future::BoxFuture;
+
+    use super::{__scope_owned, AnyRelation, Column, Model};
+    use crate::Result;
+    use crate::db::IntoExpr;
+    use crate::routing::{__Parameter, RouteModel};
+
+    #[derive(Debug)]
+    pub struct Parent<P>(pub PhantomData<fn() -> P>);
+
+    pub trait Routable<P: Model> {
+        fn parameter(&self) -> Option<&'static str>;
+
+        fn scope_owned<'a, C, K>(
+            &self,
+            relation: &'static dyn AnyRelation<C, P>,
+            foreign: &'static str,
+            owner: Column<P, K>,
+            parent: &'a __Parameter,
+            grandparents: &'a [__Parameter],
+        ) -> BoxFuture<'a, Result<Box<dyn Any + Send>>>
+        where
+            C: Model,
+            K: IntoExpr + Clone + Send + Sync + 'static;
+    }
+
+    impl<P: Model + RouteModel> Routable<P> for Parent<P> {
+        fn parameter(&self) -> Option<&'static str> {
+            Some(P::PARAMETER)
+        }
+
+        fn scope_owned<'a, C, K>(
+            &self,
+            relation: &'static dyn AnyRelation<C, P>,
+            foreign: &'static str,
+            owner: Column<P, K>,
+            parent: &'a __Parameter,
+            grandparents: &'a [__Parameter],
+        ) -> BoxFuture<'a, Result<Box<dyn Any + Send>>>
+        where
+            C: Model,
+            K: IntoExpr + Clone + Send + Sync + 'static,
+        {
+            __scope_owned::<C, P, K>(relation, foreign, owner, parent, grandparents)
+        }
+    }
+
+    pub trait Unroutable<P: Model> {
+        fn parameter(&self) -> Option<&'static str>;
+
+        fn scope_owned<'a, C, K>(
+            &self,
+            relation: &'static dyn AnyRelation<C, P>,
+            foreign: &'static str,
+            owner: Column<P, K>,
+            parent: &'a __Parameter,
+            grandparents: &'a [__Parameter],
+        ) -> BoxFuture<'a, Result<Box<dyn Any + Send>>>
+        where
+            C: Model,
+            K: IntoExpr + Clone + Send + Sync + 'static;
+    }
+
+    impl<P: Model> Unroutable<P> for &Parent<P> {
+        fn parameter(&self) -> Option<&'static str> {
+            None
+        }
+
+        fn scope_owned<'a, C, K>(
+            &self,
+            _relation: &'static dyn AnyRelation<C, P>,
+            _foreign: &'static str,
+            _owner: Column<P, K>,
+            _parent: &'a __Parameter,
+            _grandparents: &'a [__Parameter],
+        ) -> BoxFuture<'a, Result<Box<dyn Any + Send>>>
+        where
+            C: Model,
+            K: IntoExpr + Clone + Send + Sync + 'static,
+        {
+            Box::pin(async move {
+                Err(crate::error::fail(format!(
+                    "`{}` has no route key, so routes can't scope bindings to it",
+                    P::META.name,
+                )))
+            })
+        }
     }
 }

@@ -1599,6 +1599,12 @@ fn keys<'a>(columns: &'a [Column], name: &Ident) -> syn::Result<Vec<&'a Column>>
                     "a composite key field can't be `Option`",
                 ));
             }
+            if column.default {
+                return Err(syn::Error::new_spanned(
+                    &column.ident,
+                    "a composite key field can't be `#[default]`",
+                ));
+            }
         }
     }
 
@@ -1610,6 +1616,10 @@ fn composite_key_struct(model: &Ident, vis: &syn::Visibility, key_ident: &Ident,
     let doc = format!("The composite primary key of `{model}`.");
     let field_idents: Vec<&Ident> = keys.iter().map(|column| &column.ident).collect();
     let field_tys: Vec<&TokenStream> = keys.iter().map(|column| &column.ty).collect();
+    let field_docs: Vec<String> = keys
+        .iter()
+        .map(|column| format!("The `{}` key field.", column.ident.unraw()))
+        .collect();
     let display_format = keys
         .iter()
         .map(|column| format!("{}={{}}", column.ident.unraw()))
@@ -1636,7 +1646,10 @@ fn composite_key_struct(model: &Ident, vis: &syn::Visibility, key_ident: &Ident,
         )]
         #[serde(crate = "::laravel::model::__serde")]
         #vis struct #key_ident {
-            #(#vis #field_idents: #field_tys,)*
+            #(
+                #[doc = #field_docs]
+                #vis #field_idents: #field_tys,
+            )*
         }
 
         impl ::core::fmt::Display for #key_ident {
@@ -1681,6 +1694,17 @@ fn composite_key_struct(model: &Ident, vis: &syn::Visibility, key_ident: &Ident,
         impl<#(#params),*> ::laravel::model::ComparableTo<#key_ident> for (#(#params),*)
         where
             #(#params: ::laravel::model::ComparableTo<#field_tys>,)*
+        {
+            fn __typed(&self) -> ::core::option::Option<#key_ident> {
+                ::core::option::Option::Some(#key_ident {
+                    #(#field_idents: ::laravel::model::ComparableTo::__typed(&self.#indices)?,)*
+                })
+            }
+        }
+
+        impl<#(#params),*> ::laravel::model::ComparableTo<#key_ident> for &(#(#params),*)
+        where
+            #(#params: ::laravel::model::ComparableTo<#field_tys> + ::core::clone::Clone,)*
         {
             fn __typed(&self) -> ::core::option::Option<#key_ident> {
                 ::core::option::Option::Some(#key_ident {
@@ -1865,6 +1889,11 @@ mod tests {
                 "a composite key field can't be `Option`",
             ),
             (
+                "",
+                "struct User { #[key] a: i64, #[key] #[default] b: i64 }",
+                "a composite key field can't be `#[default]`",
+            ),
+            (
                 "searchable",
                 "struct User { #[key] a: i64, #[key] b: i64 }",
                 "`#[model(searchable)]` requires a model with a single-column key",
@@ -1873,6 +1902,16 @@ mod tests {
                 "",
                 "struct User { #[key] a: i64, #[key] b: i64, #[has_many] posts: HasMany<Post> }",
                 "`#[has_many]` on a model with a composite key needs an explicit `local_key = \"..\"`",
+            ),
+            (
+                "",
+                "struct User { #[key] a: i64, #[key] b: i64, #[morph_one(Comment::commentable)] comment: MorphOne<Option<Comment>> }",
+                "`#[morph_one]` requires a model with a single-column key",
+            ),
+            (
+                "",
+                "struct User { #[key] a: i64, #[key] b: i64, #[morph_many(Comment::commentable, local_key = \"a\")] comments: MorphMany<Comment> }",
+                "`#[morph_many]` requires a model with a single-column key",
             ),
             (
                 "",

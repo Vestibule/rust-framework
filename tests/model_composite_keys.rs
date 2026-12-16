@@ -1,9 +1,17 @@
-use crate::support::statements;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::support::{queue::create_table as create_jobs_table, statements};
 use futures_util::TryStreamExt;
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
-use laravel::model::{BelongsTo, HasMany, ModelNotFound, create, model, row, update};
+use laravel::http::Request;
+use laravel::model::{BelongsTo, Changes, Draft, HasMany, Hooks, ModelNotFound, create, model, row, update};
+use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
+use laravel::validation::{DatabaseRules, Rule, Rules, Valid, Validate, ValidatesRequest};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 #[model(table = "setting_users")]
 #[derive(PartialEq)]
@@ -55,6 +63,143 @@ pub struct TenantItem {
     pub title: String,
 }
 
+#[model(table = "unroutable_parents")]
+#[derive(PartialEq)]
+pub struct UnroutableParent {
+    #[key]
+    pub tenant_id: i64,
+    #[key]
+    pub code: String,
+    pub external_key: String,
+    #[has_many(foreign_key = "parent_key", local_key = "external_key")]
+    pub children: HasMany<LinkedChild>,
+}
+
+#[model(table = "linked_children")]
+#[derive(PartialEq)]
+pub struct LinkedChild {
+    pub id: i64,
+    pub parent_key: String,
+    pub label: String,
+    #[belongs_to(foreign_key = "parent_key", owner_key = "external_key")]
+    pub parent: BelongsTo<UnroutableParent>,
+}
+
+static HOOK_EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+#[model(table = "hooked_metrics", hooks)]
+#[derive(PartialEq)]
+pub struct HookedMetric {
+    #[key]
+    pub tenant_id: i64,
+    #[key]
+    pub r#type: String,
+    pub value: i64,
+}
+
+impl Hooks for HookedMetric {
+    async fn creating(_draft: &mut Draft<Self>) -> laravel::Result<()> {
+        HOOK_EVENTS.lock().unwrap().push("creating");
+        Ok(())
+    }
+
+    async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {
+        HOOK_EVENTS.lock().unwrap().push("updating");
+        Ok(())
+    }
+
+    async fn deleting(&self) -> laravel::Result<()> {
+        HOOK_EVENTS.lock().unwrap().push("deleting");
+        Ok(())
+    }
+}
+
+static RESTORED_SETTINGS: Mutex<Vec<(i64, String, String)>> = Mutex::new(Vec::new());
+
+#[derive(Queueable)]
+struct SyncUserSettings {
+    primary: UserSetting,
+    all: Vec<UserSetting>,
+}
+
+#[job(name = "composite.sync_settings")]
+impl SyncUserSettings {
+    async fn handle(self) {
+        let mut restored = RESTORED_SETTINGS.lock().unwrap();
+        restored.push((self.primary.user_id, self.primary.name, self.primary.value));
+        for setting in self.all {
+            restored.push((setting.user_id, setting.name, setting.value));
+        }
+    }
+}
+
+/// Ensures generated `{Model}Key` structs and all their public fields carry doc comments.
+#[deny(missing_docs)]
+#[allow(dead_code)]
+mod documented_composite_key {
+    use laravel::model::model;
+
+    /// A documented composite-key model.
+    #[model(table = "doc_composites")]
+    pub struct DocComposite {
+        /// Organization ID.
+        #[key]
+        pub org_id: i64,
+        /// Setting key.
+        #[key]
+        pub r#type: String,
+    }
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(anyone)]
+struct RenameTenantItem {
+    #[validate(required, unique(TenantItem::slug, ignore = route))]
+    slug: String,
+}
+
+#[derive(Deserialize, Validate)]
+struct RenameTenantItemByColumn {
+    #[validate(required)]
+    slug: String,
+}
+
+impl ValidatesRequest for RenameTenantItemByColumn {
+    async fn authorize(_: &Request) -> laravel::Result<bool> {
+        Ok(true)
+    }
+
+    async fn rules(&self, _: &Request, rules: Rules) -> laravel::Result<Rules> {
+        Ok(rules.field(
+            "slug",
+            [Rule::unique(TenantItem::slug)
+                .ignore_route::<TenantItem>("tenant_item")
+                .ignore_column("slug")],
+        ))
+    }
+}
+
+#[derive(Deserialize, Validate)]
+struct RenameTenantItemInvalidColumn {
+    #[validate(required)]
+    slug: String,
+}
+
+impl ValidatesRequest for RenameTenantItemInvalidColumn {
+    async fn authorize(_: &Request) -> laravel::Result<bool> {
+        Ok(true)
+    }
+
+    async fn rules(&self, _: &Request, rules: Rules) -> laravel::Result<Rules> {
+        Ok(rules.field(
+            "slug",
+            [Rule::unique(TenantItem::slug)
+                .ignore_route::<TenantItem>("tenant_item")
+                .ignore_column("nonexistent")],
+        ))
+    }
+}
+
 fn connection() -> ConnectionConfig {
     let mut connection = ConnectionConfig::new("sqlite::memory:");
     connection.max_connections = 1;
@@ -71,6 +216,22 @@ fn app() -> Application {
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/items/{tenant_item}", |item: TenantItem| async move { item.title });
+                route.put(
+                    "/items/{tenant_item}",
+                    |Valid(form): Valid<RenameTenantItem>| async move { form.slug },
+                );
+                route.put(
+                    "/items/{tenant_item}/by-slug",
+                    |Valid(form): Valid<RenameTenantItemByColumn>| async move { form.slug },
+                );
+                route.put(
+                    "/items/{tenant_item}/bad-column",
+                    |Valid(form): Valid<RenameTenantItemInvalidColumn>| async move { form.slug },
+                );
+                route.get(
+                    "/linked/{linked_child}",
+                    |child: LinkedChild| async move { child.label },
+                );
             });
         })
         .create()
@@ -113,6 +274,32 @@ async fn create_tables() -> laravel::Result<()> {
             table.string("slug").unique();
             table.string("title");
             table.primary(["org_id", "item_code"]);
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
+        .create("unroutable_parents", |table| {
+            table.big_integer("tenant_id");
+            table.string("code");
+            table.string("external_key").unique();
+            table.primary(["tenant_id", "code"]);
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
+        .create("linked_children", |table| {
+            table.id();
+            table.string("parent_key");
+            table.string("label");
+        })
+        .await?;
+    db::default_connection()?
+        .schema()
+        .create("hooked_metrics", |table| {
+            table.big_integer("tenant_id");
+            table.string("type");
+            table.big_integer("value");
+            table.primary(["tenant_id", "type"]);
         })
         .await?;
 
@@ -201,7 +388,7 @@ async fn find_find_many_destroy_fresh_refresh_is_and_replicate_work_with_composi
         })
         .await?;
 
-        // Find with key struct, reference, and tuple
+        // Find with key struct, reference, owned tuple, and borrowed tuple
         let key = UserSettingKey {
             user_id: 1,
             name: "theme".into(),
@@ -209,6 +396,7 @@ async fn find_find_many_destroy_fresh_refresh_is_and_replicate_work_with_composi
         assert_eq!(UserSetting::find(key.clone()).await?, Some(theme.clone()));
         assert_eq!(UserSetting::find(&key).await?, Some(theme.clone()));
         assert_eq!(UserSetting::find((1, "theme")).await?, Some(theme.clone()));
+        assert_eq!(UserSetting::find(&(1, "theme")).await?, Some(theme.clone()));
         assert_eq!(UserSettingKey::from((1, "theme")), key);
 
         // find_or_fail formats all key fields in ModelNotFound
@@ -217,11 +405,20 @@ async fn find_find_many_destroy_fresh_refresh_is_and_replicate_work_with_composi
         assert_eq!(not_found.model, "UserSetting");
         assert_eq!(not_found.key.as_deref(), Some("user_id=1, name=missing"));
 
-        // find_many with tuples and key structs
+        // find_many with tuples, borrowed slices/vecs of tuples, and key structs
         let found = UserSetting::find_many([(1, "theme"), (2, "theme")]).await?;
         assert_eq!(found.len(), 2);
         assert!(found.contains(&theme));
         assert!(found.contains(&other));
+
+        let found_borrowed = UserSetting::find_many(&[(1, "theme"), (2, "theme")]).await?;
+        assert_eq!(found_borrowed.len(), 2);
+        assert!(found_borrowed.contains(&theme));
+        assert!(found_borrowed.contains(&other));
+
+        let owned_tuples = vec![(1_i64, String::from("theme"))];
+        let found_vec_ref = UserSetting::find_many(&owned_tuples).await?;
+        assert_eq!(found_vec_ref, vec![theme.clone()]);
 
         let found_structs = UserSetting::find_many([key.clone(), UserSettingKey::from((1, "language"))]).await?;
         assert_eq!(found_structs.len(), 2);
@@ -260,8 +457,8 @@ async fn find_find_many_destroy_fresh_refresh_is_and_replicate_work_with_composi
         assert_eq!(UserSetting::find((1, "theme")).await?, None);
         assert_eq!(UserSetting::find_or_fail((1, "color_theme")).await?.value, "sepia");
 
-        // destroy accepts tuples and key structs
-        let deleted = UserSetting::destroy([(1, "color_theme"), (3, "theme")]).await?;
+        // destroy accepts borrowed and owned tuples and key structs
+        let deleted = UserSetting::destroy(&[(1, "color_theme"), (3, "theme")]).await?;
         assert_eq!(deleted, 2);
         assert_eq!(UserSetting::all().await?, vec![language.clone(), other.clone()]);
 
@@ -355,6 +552,18 @@ async fn composite_keys_work_for_five_columns_mass_updates_and_cursor_pagination
             .await?;
         assert_eq!(next.items().len(), 1);
         assert_eq!(next.items()[0].region, "us");
+
+        // Limited delete with order_by uses a composite-key subquery
+        let deleted = AuditEntry::query()
+            .order_by(AuditEntry::region.asc())
+            .order_by(AuditEntry::seq.asc())
+            .limit(1)
+            .delete()
+            .await?;
+        assert_eq!(deleted, 1);
+        assert_eq!(AuditEntry::find((1, "eu", 2026, "login", 1)).await?, None);
+        assert!(AuditEntry::find((1, "eu", 2026, "login", 2)).await?.is_some());
+        assert!(AuditEntry::find((1, "us", 2026, "login", 1)).await?.is_some());
 
         Ok(())
     })
@@ -480,6 +689,305 @@ async fn composite_key_sql_find_or_create_relations_and_chunk_by_id_error() -> l
             .unwrap_err()
             .to_string();
         assert!(err_desc.contains("composite keys"), "{err_desc}");
+
+        // first_or_create / update_or_create pull composite key columns from condition
+        let created_from_cond = UserSetting::first_or_create(
+            UserSetting::user_id.eq(user.id) & UserSetting::name.eq("timezone"),
+            create!(UserSetting { value: "UTC", .. }),
+        )
+        .await?;
+        assert_eq!(created_from_cond.user_id, user.id);
+        assert_eq!(created_from_cond.name, "timezone");
+        assert_eq!(created_from_cond.value, "UTC");
+
+        let updated_from_cond = UserSetting::update_or_create(
+            UserSetting::user_id.eq(user.id) & UserSetting::name.eq("timezone"),
+            create!(UserSetting {
+                value: "Europe/Paris",
+                ..
+            }),
+        )
+        .await?;
+        assert_eq!(updated_from_cond.value, "Europe/Paris");
+
+        let inserted_from_cond = UserSetting::update_or_create(
+            UserSetting::user_id.eq(user.id) & UserSetting::name.eq("locale"),
+            create!(UserSetting { value: "fr", .. }),
+        )
+        .await?;
+        assert_eq!(inserted_from_cond.name, "locale");
+        assert_eq!(inserted_from_cond.value, "fr");
+
+        // upsert on a composite-key model inserts new rows and updates conflicting ones
+        UserSetting::upsert(
+            [
+                row!(UserSetting {
+                    user_id: user.id,
+                    name: "locale",
+                    value: "en",
+                }),
+                row!(UserSetting {
+                    user_id: user.id,
+                    name: "currency",
+                    value: "EUR",
+                }),
+            ],
+            (UserSetting::user_id, UserSetting::name),
+            [UserSetting::value],
+        )
+        .await?;
+        assert_eq!(UserSetting::find_or_fail((user.id, "locale")).await?.value, "en");
+        assert_eq!(UserSetting::find_or_fail((user.id, "currency")).await?.value, "EUR");
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn relations_to_unroutable_composite_key_parents_and_has_many_with_count_work() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+
+        let parent = create!(UnroutableParent {
+            tenant_id: 10,
+            code: "P-1",
+            external_key: "ext-1",
+        })
+        .await?;
+        let other_parent = create!(UnroutableParent {
+            tenant_id: 10,
+            code: "P-2",
+            external_key: "ext-2",
+        })
+        .await?;
+
+        let child_a = create!(LinkedChild {
+            parent_key: "ext-1",
+            label: "first",
+        })
+        .await?;
+        let _child_b = create!(LinkedChild {
+            parent_key: "ext-1",
+            label: "second",
+        })
+        .await?;
+
+        // Single-key child with #[belongs_to(foreign_key, owner_key)] to composite-key parent without route_key
+        let loaded_child = LinkedChild::query()
+            .with(LinkedChild::parent)
+            .find_or_fail(child_a.id)
+            .await?;
+        assert_eq!(*loaded_child.parent, parent);
+        assert_eq!(child_a.parent().first().await?, Some(parent.clone()));
+
+        // Route binding on the routable child still works cleanly
+        app.get(format!("/linked/{}", child_a.id))
+            .await
+            .assert_ok()
+            .assert_see("first");
+
+        // Composite-key parent with #[has_many(local_key)] supports eager loading and with_count
+        let loaded_parent = UnroutableParent::query()
+            .with(UnroutableParent::children)
+            .with_count(UnroutableParent::children)
+            .find_or_fail((10, "P-1"))
+            .await?;
+        assert_eq!(loaded_parent.children.len(), 2);
+        assert_eq!(loaded_parent.children.count(), 2);
+
+        let empty_parent = UnroutableParent::query()
+            .with(UnroutableParent::children)
+            .with_count(UnroutableParent::children)
+            .find_or_fail((other_parent.tenant_id, other_parent.code.as_str()))
+            .await?;
+        assert!(empty_parent.children.is_empty());
+        assert_eq!(empty_parent.children.count(), 0);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unique_ignore_route_works_on_composite_key_models_with_route_key() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+
+        create!(TenantItem {
+            tenant_id: 7,
+            code: "A-1",
+            slug: "alpha",
+            title: "Alpha",
+        })
+        .await?;
+        create!(TenantItem {
+            tenant_id: 7,
+            code: "A-2",
+            slug: "beta",
+            title: "Beta",
+        })
+        .await?;
+
+        // Default composite-key ignore via #[validate(unique(TenantItem::slug, ignore = route))]
+        app.put("/items/alpha")
+            .json(json!({ "slug": "alpha" }))
+            .await
+            .assert_ok()
+            .assert_see("alpha");
+        app.put("/items/alpha")
+            .json(json!({ "slug": "gamma" }))
+            .await
+            .assert_ok()
+            .assert_see("gamma");
+        app.put("/items/alpha")
+            .json(json!({ "slug": "beta" }))
+            .await
+            .assert_status(422)
+            .assert_invalid_messages(&[("slug", "The slug has already been taken.")]);
+
+        // Explicit .ignore_column("slug") on a composite-key route model
+        app.put("/items/alpha/by-slug")
+            .json(json!({ "slug": "alpha" }))
+            .await
+            .assert_ok()
+            .assert_see("alpha");
+        app.put("/items/alpha/by-slug")
+            .json(json!({ "slug": "gamma" }))
+            .await
+            .assert_ok()
+            .assert_see("gamma");
+        app.put("/items/alpha/by-slug")
+            .json(json!({ "slug": "beta" }))
+            .await
+            .assert_status(422)
+            .assert_invalid_messages(&[("slug", "The slug has already been taken.")]);
+
+        // Unknown ignore_column fails cleanly with 500 instead of panicking
+        app.put("/items/alpha/bad-column")
+            .json(json!({ "slug": "alpha" }))
+            .await
+            .assert_status(500);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hooks_raw_key_identifiers_and_queued_key_round_trip_work_with_composite_keys() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+        HOOK_EVENTS.lock().unwrap().clear();
+
+        let mut metric = create!(HookedMetric {
+            tenant_id: 42,
+            r#type: "cpu",
+            value: 75,
+        })
+        .await?;
+        assert_eq!(
+            HookedMetric::find_or_fail(HookedMetricKey {
+                tenant_id: 42,
+                r#type: "cpu".into(),
+            })
+            .await?,
+            metric
+        );
+        assert_eq!(HookedMetric::find(&(42, "cpu")).await?, Some(metric.clone()));
+
+        update!(metric { value: 90 }).await?;
+        assert_eq!(HookedMetric::find_or_fail((42, "cpu")).await?.value, 90);
+
+        metric.delete().await?;
+        assert_eq!(HookedMetric::find((42, "cpu")).await?, None);
+        assert_eq!(*HOOK_EVENTS.lock().unwrap(), ["creating", "updating", "deleting"]);
+
+        // Queue serialization and restoration of composite-key models
+        let queue_app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_config(move |config, _| {
+                config.queue.default = "database".into();
+                config.database.default = "app".into();
+                config.database.add_connection("app", connection());
+            })
+            .create();
+
+        queue_app
+            .scope(async || {
+                create_tables().await?;
+                let conn = db::default_connection()?;
+                conn.query(db::AssertSqlSafe(create_jobs_table(conn.driver())))
+                    .statement()
+                    .await?;
+
+                let mut theme = create!(UserSetting {
+                    user_id: 9,
+                    name: "theme",
+                    value: "dark",
+                })
+                .await?;
+                let language = create!(UserSetting {
+                    user_id: 9,
+                    name: "language",
+                    value: "en",
+                })
+                .await?;
+
+                RESTORED_SETTINGS.lock().unwrap().clear();
+                SyncUserSettings {
+                    primary: theme.clone(),
+                    all: vec![theme.clone(), language],
+                }
+                .dispatch()
+                .await?;
+
+                // Verify the queued payload stores the composite keys as JSON objects
+                let payload: String = conn
+                    .query("SELECT payload FROM jobs ORDER BY id")
+                    .select_as()
+                    .await?
+                    .remove(0);
+                let data = serde_json::from_str::<Value>(&payload).unwrap()["data"].clone();
+                assert_eq!(
+                    data,
+                    json!({
+                        "primary": { "user_id": 9, "name": "theme" },
+                        "all": [
+                            { "user_id": 9, "name": "theme" },
+                            { "user_id": 9, "name": "language" },
+                        ],
+                    })
+                );
+
+                // Update the row before the worker runs so we confirm restoration reloads from DB
+                update!(theme { value: "light" }).await?;
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            queue_app.command("queue:work --stop-when-empty"),
+        )
+        .await
+        .expect("worker finishes")
+        .assert_successful();
+
+        assert_eq!(
+            *RESTORED_SETTINGS.lock().unwrap(),
+            vec![
+                (9, "theme".into(), "light".into()),
+                (9, "theme".into(), "light".into()),
+                (9, "language".into(), "en".into()),
+            ]
+        );
 
         Ok(())
     })

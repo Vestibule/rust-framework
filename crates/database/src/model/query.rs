@@ -658,7 +658,9 @@ impl<M: Model> Builder<M> {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Builder::chunk_by_id`].
+    /// Returns an error when `M` has a composite primary key (use [`Self::chunk`] with `order_by`
+    /// or [`Self::cursor_paginate`] instead), and returns the same errors as
+    /// [`Builder::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
         if M::META.key.is_composite() {
@@ -677,7 +679,8 @@ impl<M: Model> Builder<M> {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::chunk_by_id`].
+    /// Returns an error when `M` has a composite primary key, and returns the same errors as
+    /// [`Self::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id_desc(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
         if M::META.key.is_composite() {

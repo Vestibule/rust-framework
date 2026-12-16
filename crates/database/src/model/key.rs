@@ -79,6 +79,12 @@ impl<M: Model> Key<M> {
         }
     }
 
+    /// Returns the single key [`Column`], or `None` for a composite key.
+    #[must_use]
+    pub const fn as_column(&self) -> Option<Column<M, M::Key>> {
+        self.column
+    }
+
     /// Returns the single key [`Column`].
     ///
     /// # Panics

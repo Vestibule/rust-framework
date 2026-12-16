@@ -1696,6 +1696,14 @@ macro_rules! row_tuples {
                 Expr(ExprKind::Row(vec![$($item.into_expr()),+]))
             }
         }
+
+        impl<$($item: Clone + IntoExpr),+> IntoExpr for &($($item,)+) {
+            #[expect(non_snake_case, reason = "the bindings reuse the type parameter names")]
+            fn into_expr(self) -> Expr {
+                let ($($item,)+) = self;
+                Expr(ExprKind::Row(vec![$($item.clone().into_expr()),+]))
+            }
+        }
     )+ };
 }
 

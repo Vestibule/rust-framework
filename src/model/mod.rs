@@ -324,9 +324,9 @@ pub use laravel_rust_model_macros::join_row;
 /// | --- | --- |
 /// | `table = ".."` | The table. By default, the plural of the struct's name in snake case, so `BlogPost` is `blog_posts` |
 /// | `connection = ".."` | The connection queries run on, instead of the default connection |
-/// | `route_key = ".."` | The field that route model binding finds the model by, instead of the key. A route's `{post:slug}` names another for that route |
+/// | `route_key = ".."` | The field that route model binding finds the model by, instead of the key. Required for route model binding on a composite-key model. A route's `{post:slug}` names another for that route |
 /// | `hooks` | You implement [`Hooks`] for the model. Without it, the macro implements the defaults |
-/// | `#[key]` | The key field, instead of `id` |
+/// | `#[key]` | The key field, instead of `id`. Mark multiple fields (up to 8) for a composite primary key, which generates a `{Model}Key` struct |
 /// | `#[column("..")]` | The field's column, instead of the field's name |
 /// | `#[default]` | The database supplies the column's value when an insert leaves it out |
 /// | `#[embed]` | A [`db::Embed`](crate::db::Embed) field, a column per field of its struct, named after the field, as `total_amount` for `total`. Takes `prefix = ".."` |
@@ -396,13 +396,17 @@ pub use laravel_rust_model_macros::join_row;
 /// itself. Every column serializes, so mark the columns that must stay on the server with
 /// `#[serde(skip)]`. Derive `Deserialize` when you read the model back, such as from a cache.
 ///
-/// The macro implements [`Model`], [`FromRow`](crate::db::FromRow), and
-/// [`RouteModel`](crate::routing::RouteModel), so a handler can take the model as an argument. It
-/// also implements [`Hooks`] unless the model has `hooks`. It adds a [`Column`] constant for each
-/// field, such as `Person::slug`, and the methods `query`, `all`, `find`, `find_or_fail`,
-/// `find_many`, `first_where`, `create`, `destroy`, `first_or_create`, `update_or_create`,
-/// `upsert`, `update`, `increment`, `decrement`, `delete`, `delete_quietly`, `fresh`, `refresh`,
-/// `is`, `is_not`, `without_relations`, `replicate`, and `load`.
+/// The macro implements [`Model`], [`FromRow`](crate::db::FromRow), and (for single-key models,
+/// or composite-key models with an explicit `route_key`)
+/// [`RouteModel`](crate::routing::RouteModel), so a handler can take the model as an argument. For
+/// a model with a composite primary key (`#[key]` on multiple fields), it also generates a
+/// `{Model}Key` struct and lets `find`, `find_or_fail`, `find_many`, and `destroy` accept either
+/// `{Model}Key` or a tuple of its field values. It also implements [`Hooks`] unless the model has
+/// `hooks`. It adds a [`Column`] constant for each field, such as `Person::slug`, and the methods
+/// `query`, `all`, `find`, `find_or_fail`, `find_many`, `first_where`, `create`, `destroy`,
+/// `first_or_create`, `update_or_create`, `upsert`, `update`, `increment`, `decrement`, `delete`,
+/// `delete_quietly`, `fresh`, `refresh`, `is`, `is_not`, `without_relations`, `replicate`, and
+/// `load`.
 ///
 /// A field can't use one of those names, or `fill` or `quietly`, which the builders have. Give
 /// the field another name, and keep the column's name with `#[column("..")]`.
@@ -442,6 +446,28 @@ pub use laravel_rust_model_macros::join_row;
 ///
 /// #[listener(queued)]
 /// async fn archive(event: Event<Deleted<User>>) {}
+/// ```
+///
+/// An `of_many` / `latest_of_many` / `oldest_of_many` relation requires the related model to have
+/// a single-column primary key:
+///
+/// ```compile_fail,E0080
+/// # use laravel::model::{HasOne, model};
+/// #[model]
+/// pub struct User {
+///     pub id: i64,
+///     #[has_one(latest_of_many = Setting::rank)]
+///     pub top_setting: HasOne<Option<Setting>>,
+/// }
+///
+/// #[model]
+/// pub struct Setting {
+///     #[key]
+///     pub user_id: i64,
+///     #[key]
+///     pub name: String,
+///     pub rank: i64,
+/// }
 /// ```
 pub use laravel_rust_model_macros::model;
 
@@ -636,7 +662,7 @@ pub use laravel_rust_model_macros::update;
 #[doc(hidden)]
 pub use self::route::{
     __RouteBinding, __RouteScope, __Side, __bind, __find_by_route_key, __find_in_route, __matches_extractor,
-    __route_field, __scope_owned, __scope_through,
+    __route_field, __route_scope, __scope_owned, __scope_through,
 };
 pub use self::users::Users;
 #[doc(hidden)]

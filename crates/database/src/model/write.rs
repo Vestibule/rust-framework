@@ -512,7 +512,7 @@ impl<M> std::fmt::Debug for Assignments<M> {
 
 /// Columns of model `M`, which a model's `upsert` accepts for `unique_by` and `updates`.
 ///
-/// The columns are either an array of columns of one type, or a tuple of up to six columns, such
+/// The columns are either an array of columns of one type, or a tuple of up to eight columns, such
 /// as `(User::email, User::votes)`.
 pub trait Columns<M> {
     /// Returns the columns' names.
@@ -541,7 +541,9 @@ column_tuples!(
     (A 0, B 1, C 2),
     (A 0, B 1, C 2, D 3),
     (A 0, B 1, C 2, D 3, E 4),
-    (A 0, B 1, C 2, D 3, E 4, F 5)
+    (A 0, B 1, C 2, D 3, E 4, F 5),
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6),
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
 );
 
 #[doc(hidden)]

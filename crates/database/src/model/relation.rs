@@ -1552,7 +1552,8 @@ pub struct OfMany {
 
 impl OfMany {
     /// The row with the largest value of `column`.
-    pub const fn max<N, T>(column: Column<N, T>) -> Self {
+    pub const fn max<N: Model, T>(column: Column<N, T>) -> Self {
+        let _ = N::META.key.column();
         Self {
             column: column.name(),
             direction: Direction::Desc,
@@ -1560,7 +1561,8 @@ impl OfMany {
     }
 
     /// The row with the smallest value of `column`.
-    pub const fn min<N, T>(column: Column<N, T>) -> Self {
+    pub const fn min<N: Model, T>(column: Column<N, T>) -> Self {
+        let _ = N::META.key.column();
         Self {
             column: column.name(),
             direction: Direction::Asc,

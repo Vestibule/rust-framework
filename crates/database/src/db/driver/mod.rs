@@ -296,7 +296,9 @@ impl DriverConn {
     pub(crate) fn connect<'a>(
         options: &'a DriverOptions,
         deadline: tokio::time::Instant,
+        join_on_drop: bool,
     ) -> BoxFuture<'a, Result<Self, DatabaseError>> {
+        let _ = join_on_drop;
         Box::pin(async move {
             match options {
                 #[cfg(feature = "database-postgres")]
@@ -308,9 +310,9 @@ impl DriverConn {
                     mysql::MySqlConn::connect(options, deadline).await.map(Self::MySql)
                 }
                 #[cfg(feature = "database-sqlite")]
-                DriverOptions::Sqlite(options) => {
-                    sqlite::SqliteConn::connect(options, deadline).await.map(Self::Sqlite)
-                }
+                DriverOptions::Sqlite(options) => sqlite::SqliteConn::connect(options, deadline, join_on_drop)
+                    .await
+                    .map(Self::Sqlite),
             }
         })
     }
@@ -321,6 +323,30 @@ impl DriverConn {
             Self::Sqlite(conn) => conn.is_read_only(),
             #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
             _ => false,
+        }
+    }
+
+    /// Close connections whose backend can finish synchronously without a runtime (SQLite),
+    /// returning network-backed connections so the pool can still close them asynchronously.
+    #[cfg_attr(
+        all(
+            not(feature = "database-sqlite"),
+            any(feature = "database-postgres", feature = "database-mysql")
+        ),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "only SQLite closes synchronously and returns `None`"
+        )
+    )]
+    pub(crate) fn close_blocking(self) -> Option<Self> {
+        match self {
+            #[cfg(feature = "database-sqlite")]
+            Self::Sqlite(mut conn) => {
+                conn.close_blocking();
+                None
+            }
+            #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+            other => Some(other),
         }
     }
 

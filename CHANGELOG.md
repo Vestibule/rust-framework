@@ -2,6 +2,10 @@
 
 ## [Unreleased](https://github.com/laravel/rust-framework/compare/v0.4.0...0.x)
 
+### Fixed
+
+* Parallel tests using [`refresh_database`](docs/testing.md#refreshing-the-database) on a SQLite file now close and roll back each test's SQLite connection before unlocking its database copy, and keep the copy locked while any connection, transaction, or cursor outlives the application. Writable SQLite test transactions also now begin with `BEGIN IMMEDIATE` so claiming a copy waits on the busy timeout instead of failing with `database is locked`.
+
 ## [v0.4.0](https://github.com/laravel/rust-framework/compare/v0.3.0...v0.4.0) - 2026-12-16
 
 ### Unique jobs

@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -78,12 +78,20 @@ enum Command {
     Close,
 }
 
+#[derive(Default)]
+struct WorkerPhase {
+    closing: bool,
+    exited: bool,
+}
+
 pub(crate) struct SqliteConn {
     tx: Option<mpsc::Sender<Command>>,
     interrupt: Arc<InterruptHandle>,
+    phase: Arc<Mutex<WorkerPhase>>,
     closed: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     read_only: bool,
+    join_on_drop: bool,
 }
 
 struct CancelGuard<'a> {
@@ -109,15 +117,59 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
+struct ConnectWorkerGuard {
+    tx: Option<mpsc::Sender<Command>>,
+    worker: Option<JoinHandle<()>>,
+    join_on_drop: bool,
+}
+
+impl ConnectWorkerGuard {
+    const fn new(tx: mpsc::Sender<Command>, worker: JoinHandle<()>, join_on_drop: bool) -> Self {
+        Self {
+            tx: Some(tx),
+            worker: Some(worker),
+            join_on_drop,
+        }
+    }
+
+    fn into_parts(mut self) -> (mpsc::Sender<Command>, JoinHandle<()>) {
+        let tx = self.tx.take().expect("command sender present until taken");
+        let worker = self.worker.take().expect("worker handle present until taken");
+        (tx, worker)
+    }
+
+    fn join(&mut self) {
+        drop(self.tx.take());
+        if let Some(worker) = self.worker.take()
+            && std::thread::current().id() != worker.thread().id()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for ConnectWorkerGuard {
+    fn drop(&mut self) {
+        if self.join_on_drop {
+            self.join();
+        } else {
+            drop(self.tx.take());
+        }
+    }
+}
+
 impl SqliteConn {
     pub(crate) async fn connect(
         options: &SqliteOptions,
         deadline: tokio::time::Instant,
+        join_on_drop: bool,
     ) -> Result<Self, DatabaseError> {
         let read_only = options.read_only;
         let options = options.clone();
         let (init_tx, init_rx) = oneshot::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+        let phase = Arc::new(Mutex::new(WorkerPhase::default()));
+        let worker_phase = Arc::clone(&phase);
         let closed = Arc::new(AtomicBool::new(false));
         let worker_closed = Arc::clone(&closed);
 
@@ -137,40 +189,63 @@ impl SqliteConn {
                     worker_closed.store(true, Ordering::Release);
                     return;
                 }
-                worker_loop(conn, &cmd_rx);
+                worker_loop(conn, &cmd_rx, &worker_phase);
                 worker_closed.store(true, Ordering::Release);
             })
             .map_err(DatabaseError::Io)?;
+        let mut guard = ConnectWorkerGuard::new(cmd_tx, worker, join_on_drop);
 
         let interrupt = match tokio::time::timeout_at(deadline, init_rx).await {
             Ok(Ok(Ok(interrupt))) => interrupt,
             Ok(Ok(Err(error))) => {
-                let _ = worker.join();
+                guard.join();
                 return Err(error);
             }
             Ok(Err(_)) => {
-                let _ = worker.join();
+                guard.join();
                 return Err(DatabaseError::Protocol(
                     "SQLite worker thread terminated during connect".into(),
                 ));
             }
             Err(_) => {
-                drop(cmd_tx);
                 return Err(DatabaseError::PoolTimedOut);
             }
         };
+        let (cmd_tx, worker) = guard.into_parts();
 
         Ok(Self {
             tx: Some(cmd_tx),
             interrupt: Arc::new(interrupt),
+            phase,
             closed,
             worker: Some(worker),
             read_only,
+            join_on_drop,
         })
     }
 
     pub(crate) const fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn signal_close(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Command::Close);
+        }
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        phase.closing = true;
+        if !phase.exited {
+            self.interrupt.interrupt();
+        }
+    }
+
+    pub(crate) fn close_blocking(&mut self) {
+        self.signal_close();
+        if let Some(worker) = self.worker.take()
+            && std::thread::current().id() != worker.thread().id()
+        {
+            let _ = worker.join();
+        }
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -188,9 +263,11 @@ impl SqliteConn {
     /// Closes the SQLite connection deterministically and waits for the worker thread to exit so
     /// `-wal` / `-shm` files are checkpointed and removed before returning.
     pub(crate) async fn close(mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Command::Close);
+        if self.join_on_drop {
+            self.close_blocking();
+            return;
         }
+        self.signal_close();
         if let Some(worker) = self.worker.take() {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = worker.join();
@@ -388,8 +465,10 @@ impl SqliteConn {
 
 impl Drop for SqliteConn {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Command::Close);
+        if self.join_on_drop {
+            self.close_blocking();
+        } else if self.tx.is_some() {
+            self.signal_close();
         }
     }
 }
@@ -452,8 +531,11 @@ fn open_sqlite(options: &SqliteOptions) -> Result<Connection, DatabaseError> {
     Ok(conn)
 }
 
-fn worker_loop(conn: Connection, rx: &mpsc::Receiver<Command>) {
+fn worker_loop(conn: Connection, rx: &mpsc::Receiver<Command>, phase: &Mutex<WorkerPhase>) {
     while let Ok(command) = rx.recv() {
+        if matches!(command, Command::Close) || phase.lock().unwrap_or_else(PoisonError::into_inner).closing {
+            break;
+        }
         match command {
             Command::Ping { reply } => {
                 let _ = reply.send(conn.execute_batch("").map_err(map_rusqlite_error));
@@ -523,11 +605,17 @@ fn worker_loop(conn: Connection, rx: &mpsc::Receiver<Command>) {
             Command::Stream { sql, params, tx } => {
                 run_stream(&conn, &sql, &params, &tx);
             }
-            Command::Close => break,
+            Command::Close => unreachable!("handled before command dispatch"),
         }
     }
-    // `conn` drops here synchronously on the worker thread, running `sqlite3_close_v2` and
-    // checkpointing / removing `-wal` and `-shm` files before the thread exits.
+    phase.lock().unwrap_or_else(PoisonError::into_inner).exited = true;
+    // Clear any lingering `db->u1.isInterrupted` flag (such as from an earlier cancelled query's
+    // `CancelGuard` or `StreamState`, or `signal_close`) by entering `sqlite3_prepare_v3` ->
+    // `sqlite3RunParser` with `nVdbeActive == 0` before `sqlite3_close_v2` runs its passive WAL
+    // checkpoint. (`Connection::execute_batch("")` is a pure-Rust no-op on empty SQL.)
+    drop(conn.prepare(""));
+    // `conn` drops here synchronously on the worker thread, rolling back any open transaction and
+    // running `sqlite3_close_v2` to checkpoint and unlink `-wal` / `-shm` files before exiting.
     drop(conn);
 }
 
@@ -987,4 +1075,81 @@ fn sqlite_type_mismatch(expected: &str, actual: &SqliteCell) -> crate::Error {
     crate::error::fail(format!(
         "mismatched types; Rust type `{expected}` is not compatible with SQLite type `{kind}`"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::StreamExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_stream_clears_interrupt_flag_so_wal_checkpoint_unlinks_sidecars_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("database.sqlite");
+        let wal_path = dir.path().join("database.sqlite-wal");
+        let mut options = SqliteOptions::new();
+        options.filename = db_path;
+        options.in_memory = false;
+        options.create_if_missing = true;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        let mut conn = SqliteConn::connect(&options, deadline, true)
+            .await
+            .expect("SQLite connection should open");
+        conn.execute_simple("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);")
+            .await
+            .expect("table should be created");
+        conn.execute_simple("INSERT INTO items (name) VALUES ('committed-wal-frame');")
+            .await
+            .expect("row should be committed to WAL");
+        assert!(wal_path.exists(), "expected unbackfilled frames in `-wal` before close");
+
+        {
+            let mut stream = conn
+                .query_stream(
+                    "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 400) SELECT x FROM cnt",
+                    &[],
+                    6,
+                )
+                .await
+                .expect("stream should start");
+            let first = stream
+                .next()
+                .await
+                .expect("stream should yield a row")
+                .expect("first row should succeed");
+            let DriverRow::Sqlite(row) = first else {
+                panic!("expected SQLite row");
+            };
+            assert_eq!(row.decode_i64(0).expect("integer cell"), 1);
+            // Dropping `stream` triggers `StreamState::drop` -> `sqlite3_interrupt` while the
+            // worker is blocked sending batches on the bounded channel.
+        }
+
+        drop(conn);
+
+        let mut remaining: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("temp directory should be readable")
+            .map(|entry| {
+                entry
+                    .expect("dir entry should be readable")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, ["database.sqlite"]);
+
+        let mut reopened = SqliteConn::connect(&options, deadline, true)
+            .await
+            .expect("reopened SQLite connection should open");
+        let row = reopened
+            .query_one("SELECT name FROM items WHERE id = 1", &[], 6, false)
+            .await
+            .expect("select should succeed")
+            .expect("committed row should be persisted in main database file");
+        assert_eq!(row.decode_string(0).expect("string cell"), "committed-wal-frame");
+    }
 }
